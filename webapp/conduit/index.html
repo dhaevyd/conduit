@@ -366,6 +366,7 @@
       justify-content: center;
     }
     #modal-overlay.open { display: flex; }
+    #secret-overlay.open { display: flex; }
 
     #modal {
       background: var(--surface);
@@ -561,12 +562,15 @@
           <h1>Hosts</h1>
           <p>SSH servers available to Conduit and connected agents</p>
         </div>
-        <button class="btn-primary" id="btn-add-host">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-            <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
-          </svg>
-          Add host
-        </button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn-ghost" id="btn-reset-secret" title="Change dashboard key">🔑</button>
+          <button class="btn-primary" id="btn-add-host">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+            </svg>
+            Add host
+          </button>
+        </div>
       </div>
       <div id="hosts-container">
         <div class="empty-state">
@@ -616,6 +620,24 @@
       <div class="modal-actions">
         <button type="button" class="btn-ghost" id="modal-cancel">Cancel</button>
         <button type="submit" class="btn-primary" id="modal-save">Save host</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Dashboard secret gate (separate from the MCP secret) -->
+<div id="secret-overlay" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:200; align-items:center; justify-content:center;">
+  <div style="background:var(--surface); border:1px solid var(--border); border-radius:12px; width:380px; max-width:calc(100vw - 32px); padding:24px;">
+    <h2 style="font-size:15px; font-weight:600; margin-bottom:8px; color:var(--fg);">Connect to Conduit</h2>
+    <p style="font-size:12px; color:var(--muted); margin-bottom:16px;">Enter this instance's dashboard key to manage hosts.</p>
+    <form id="secret-form" autocomplete="off">
+      <div class="form-group">
+        <label>Dashboard key</label>
+        <input id="secret-input" type="password" placeholder="DASHBOARD_SECRET" required />
+      </div>
+      <p id="secret-error" style="font-size:12px; color:var(--red); min-height:16px; margin-bottom:4px;"></p>
+      <div class="modal-actions">
+        <button type="submit" class="btn-primary">Connect</button>
       </div>
     </form>
   </div>
@@ -743,7 +765,18 @@ function makeTerm(container) {
 // ttyd WebSocket protocol:
 //   recv: '0'+JSON (auth/prefs) | '1'+data (output) | '2'+title
 //   send: '0'+JSON (auth)       | '1'+data (input)  | '2'+JSON (resize)
-function connectTtyd(slot, term, fit) {
+// Builds the `ssh ...` command line for a host entry. Values are shell-quoted
+// since they land on the remote shell's command line via the ttyd session.
+function shQuote(s) { return `'${String(s).replace(/'/g, `'\\''`)}'`; }
+function sshCommandFor(host) {
+  const parts = ['ssh'];
+  if (host.port && Number(host.port) !== 22) parts.push('-p', String(Number(host.port)));
+  if (host.keyPath) parts.push('-i', shQuote(host.keyPath));
+  parts.push(`${host.user}@${host.host}`);
+  return parts.join(' ') + '\r';
+}
+
+function connectTtyd(slot, term, fit, initialCommand) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const base  = MCP_API.replace(/^https?/, proto);
   const url   = `${base}/ttyd/${slot}/ws`;
@@ -759,6 +792,10 @@ function connectTtyd(slot, term, fit) {
       ws.send('0' + JSON.stringify({ AuthToken: '' }));
       const { cols, rows } = term;
       ws.send('2' + JSON.stringify({ columns: cols, rows }));
+      // Give the shell a beat to be ready for input before auto-typing the
+      // SSH command, so "Open terminal" on a host actually connects to it
+      // instead of landing on a blank local shell.
+      if (initialCommand) setTimeout(() => ws?.readyState === 1 && ws.send('1' + initialCommand), 300);
     };
 
     ws.onmessage = ({ data }) => {
@@ -804,7 +841,7 @@ function connectTtyd(slot, term, fit) {
   };
 }
 
-function openTab() {
+function openTab(host) {
   const usedSlots = tabs.map(t => t.slot);
   let slot = null;
   for (let i = 1; i <= MAX_SLOTS; i++) {
@@ -813,7 +850,7 @@ function openTab() {
   if (!slot) { alert(`Maximum ${MAX_SLOTS} tabs open. Close one first.`); return; }
 
   const id    = `tab-${Date.now()}`;
-  const label = `shell ${nextTabNum++}`;
+  const label = host ? host.label : `shell ${nextTabNum++}`;
 
   const pane = document.createElement('div');
   pane.id        = `pane-${id}`;
@@ -821,7 +858,7 @@ function openTab() {
   document.getElementById('terminal-area').appendChild(pane);
 
   const { term, fit } = makeTerm(pane);
-  const conn = connectTtyd(slot, term, fit);
+  const conn = connectTtyd(slot, term, fit, host ? sshCommandFor(host) : null);
 
   // tap terminal on mobile → focus (brings up keyboard)
   pane.addEventListener('touchend', () => term.focus(), { passive: true });
@@ -886,9 +923,20 @@ document.addEventListener('keydown', e => {
 });
 
 // ── Hosts ──
+// /api/hosts requires DASHBOARD_SECRET (separate from the MCP secret).
+// We ask for it once and keep it in localStorage, like a connect screen.
+function dashboardSecret() { return localStorage.getItem('conduit_dashboard_secret') || ''; }
+function setDashboardSecret(s) { localStorage.setItem('conduit_dashboard_secret', s); }
+function authHeaders(extra = {}) {
+  const s = dashboardSecret();
+  return s ? { ...extra, 'Authorization': `Bearer ${s}` } : extra;
+}
+
 async function loadHosts() {
+  if (!dashboardSecret()) { showSecretForm(); hostsCache = []; renderHosts([]); return; }
   try {
-    const r = await fetch(`${MCP_API}/api/hosts`);
+    const r = await fetch(`${MCP_API}/api/hosts`, { headers: authHeaders() });
+    if (r.status === 401) { showSecretForm('That key was rejected. Try again.'); hostsCache = []; renderHosts([]); return; }
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const { hosts } = await r.json();
     hostsCache = hosts || [];
@@ -941,7 +989,7 @@ document.getElementById('hosts-container').addEventListener('click', e => {
   const id   = btn.closest('.host-card')?.dataset.id;
   const host = hostsCache.find(h => h.id === id);
   if (!host) return;
-  if (btn.dataset.action === 'open')   { switchView('terminal'); openTab(); }
+  if (btn.dataset.action === 'open')   { switchView('terminal'); openTab(host); }
   if (btn.dataset.action === 'edit')   showHostForm(host);
   if (btn.dataset.action === 'delete') deleteHost(host.id);
 });
@@ -981,7 +1029,8 @@ document.getElementById('host-form').addEventListener('submit', async e => {
   };
   try {
     const url = editingHostId ? `${MCP_API}/api/hosts/${editingHostId}` : `${MCP_API}/api/hosts`;
-    await fetch(url, { method: editingHostId ? 'PUT' : 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    const r = await fetch(url, { method: editingHostId ? 'PUT' : 'POST', headers: authHeaders({'Content-Type':'application/json'}), body: JSON.stringify(payload) });
+    if (r.status === 401) { showSecretForm('That key was rejected. Try again.'); return; }
     closeModal();
     loadHosts();
   } catch (err) { alert('Failed to save host: ' + err.message); }
@@ -989,9 +1038,31 @@ document.getElementById('host-form').addEventListener('submit', async e => {
 
 async function deleteHost(id) {
   if (!confirm('Delete this host?')) return;
-  await fetch(`${MCP_API}/api/hosts/${id}`, { method: 'DELETE' });
+  const r = await fetch(`${MCP_API}/api/hosts/${id}`, { method: 'DELETE', headers: authHeaders() });
+  if (r.status === 401) { showSecretForm('That key was rejected. Try again.'); return; }
   loadHosts();
 }
+
+function showSecretForm(message) {
+  document.getElementById('secret-error').textContent = message || '';
+  document.getElementById('secret-overlay').classList.add('open');
+  document.getElementById('secret-input').focus();
+}
+
+document.getElementById('secret-form').addEventListener('submit', e => {
+  e.preventDefault();
+  const val = document.getElementById('secret-input').value.trim();
+  if (!val) return;
+  setDashboardSecret(val);
+  document.getElementById('secret-overlay').classList.remove('open');
+  document.getElementById('secret-input').value = '';
+  loadHosts();
+});
+
+document.getElementById('btn-reset-secret').addEventListener('click', () => {
+  localStorage.removeItem('conduit_dashboard_secret');
+  showSecretForm('Enter the dashboard key for this Conduit instance.');
+});
 
 // ── Mobile bottom nav ──
 document.querySelectorAll('#mobile-nav .mob-nav-btn[data-view]').forEach(btn => {
