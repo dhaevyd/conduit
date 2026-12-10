@@ -1,4 +1,5 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
@@ -9,15 +10,46 @@ import { dockerPs, dockerLogs, dockerExec, dockerRestart, dockerCompose } from '
 
 const PORT   = Number(process.env.PORT || 8932);
 const SECRET = process.env.MCP_SECRET || '';
+const DASHBOARD_SECRET = process.env.DASHBOARD_SECRET || '';
 
 if (!SECRET || SECRET.length < 16) {
   console.error('[conduit-mcp] MCP_SECRET must be set and at least 16 characters.');
   process.exit(1);
 }
 
+if (!DASHBOARD_SECRET || DASHBOARD_SECRET.length < 16) {
+  console.error('[conduit-mcp] DASHBOARD_SECRET must be set and at least 16 characters.');
+  process.exit(1);
+}
+
 // ── helpers ──────────────────────────────────────────────────────────────────
 function text(s) { return { content: [{ type: 'text', text: String(s) }] }; }
 function err(s)  { return { content: [{ type: 'text', text: `ERROR: ${s}` }], isError: true }; }
+
+// Timing-safe comparison of two strings of possibly-different length.
+function secretsMatch(a, b) {
+  const bufA = Buffer.from(String(a ?? ''));
+  const bufB = Buffer.from(String(b ?? ''));
+  if (bufA.length !== bufB.length) {
+    // Still do a constant-time compare against a same-length buffer so the
+    // response time doesn't leak the correct secret's length.
+    crypto.timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// The REST API manages host credentials (passwords / key paths), so it needs
+// its own gate — a separate secret from MCP_SECRET, not shared with the
+// agent endpoint. Accept it via:
+//   Authorization: Bearer <secret>   (preferred)
+//   X-Conduit-Secret: <secret>       (fallback for simple clients)
+function isAuthorized(req) {
+  const auth = req.headers['authorization'] || '';
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+  const headerSecret = req.headers['x-conduit-secret'] || '';
+  return secretsMatch(bearer, DASHBOARD_SECRET) || secretsMatch(headerSecret, DASHBOARD_SECRET);
+}
 
 function getHost(id) {
   const hosts = loadHosts();
@@ -292,7 +324,7 @@ const httpServer = http.createServer(async (req, res) => {
   // CORS for browser UI
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Conduit-Secret');
   if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
 
   if (url.pathname === '/health') {
@@ -300,8 +332,15 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // REST: /api/hosts
+  // REST: /api/hosts — holds SSH credentials, so it requires the same
+  // secret as the MCP endpoint (Authorization: Bearer <secret> or
+  // X-Conduit-Secret: <secret>). Previously unauthenticated.
   if (parts[0] === 'api' && parts[1] === 'hosts') {
+    if (!isAuthorized(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
     const id = parts[2];
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -323,7 +362,7 @@ const httpServer = http.createServer(async (req, res) => {
   }
 
   // MCP: /mcp/<secret>
-  if (parts[0] === 'mcp' && parts[1] === SECRET) {
+  if (parts[0] === 'mcp' && secretsMatch(parts[1], SECRET)) {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks).toString('utf8');

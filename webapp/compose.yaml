@@ -23,6 +23,7 @@ services:
     environment:
       PORT: "8932"
       MCP_SECRET: "${MCP_SECRET}"
+      DASHBOARD_SECRET: "${DASHBOARD_SECRET}"
       HOSTS_FILE: "/config/hosts.yaml"
       TZ: "${TZ:-Europe/Dublin}"
     volumes:
