@@ -10,7 +10,7 @@ function getAuth(h) {
   return { password: h.password || '' };
 }
 
-function connect(h) {
+export function connect(h) {
   return new Promise((resolve, reject) => {
     const conn = new Client();
     conn.on('ready', () => resolve(conn));
@@ -113,6 +113,18 @@ export function sftpList(h, path) {
 export function sftpDelete(h, path) {
   return sftpOp(h, sftp => new Promise((res, rej) => {
     sftp.unlink(path, err => err ? rej(err) : res());
+  }));
+}
+
+// Appends to a remote file instead of truncating it (createWriteStream's
+// default flag is 'w'). Used by append_file so growing a log/config doesn't
+// require reading the whole thing back first.
+export function sftpAppend(h, path, content) {
+  return sftpOp(h, sftp => new Promise((res, rej) => {
+    const s = sftp.createWriteStream(path, { flags: 'a' });
+    s.on('close', res);
+    s.on('error', rej);
+    s.end(typeof content === 'string' ? Buffer.from(content) : content);
   }));
 }
 

@@ -25,6 +25,11 @@ services:
       MCP_SECRET: "${MCP_SECRET}"
       DASHBOARD_SECRET: "${DASHBOARD_SECRET}"
       HOSTS_FILE: "/config/hosts.yaml"
+      AUDIT_LOG_FILE: "/config/audit.log"
+      # Off by default: state-changing tools (write/delete/exec/restart/
+      # commit/push/...) require confirm:true per call. Set to "true" only
+      # for a fully trusted, already-gated calling agent/connector.
+      CONDUIT_AUTO_APPROVE: "${CONDUIT_AUTO_APPROVE:-false}"
       TZ: "${TZ:-Europe/Dublin}"
     volumes:
       - ./config:/config
