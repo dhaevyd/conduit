@@ -1,0 +1,31 @@
+services:
+
+  conduit-home:
+    image: conduit-home:latest
+    restart: unless-stopped
+    environment:
+      MAX_SLOTS: "${MAX_SLOTS:-10}"
+      TTYD_BASE_PORT: "7680"
+      MCP_API_URL: ""
+      TZ: "${TZ:-Europe/Dublin}"
+    volumes:
+      - ./conduit-home:/root
+      - ./conduit-static:/var/www/conduit
+
+    ports:
+      - "${WEB_PORT:-3000}:80"
+    depends_on:
+      - conduit-mcp
+
+  conduit-mcp:
+    image: conduit-mcp:latest
+    restart: unless-stopped
+    environment:
+      PORT: "8932"
+      MCP_SECRET: "${MCP_SECRET}"
+      HOSTS_FILE: "/config/hosts.yaml"
+      TZ: "${TZ:-Europe/Dublin}"
+    volumes:
+      - ./config:/config
+    ports:
+      - "${MCP_PORT:-8932}:8932"

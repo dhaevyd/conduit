@@ -1,0 +1,12 @@
+{
+  "name": "conduit-mcp",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "server.js",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "js-yaml": "^4.1.0",
+    "ssh2": "^1.16.0",
+    "zod": "^3.22.0"
+  }
+}

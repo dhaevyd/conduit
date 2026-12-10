@@ -1,0 +1,1173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Conduit</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%231a1b26'/><polyline points='6,22 13,15 6,8' fill='none' stroke='%237aa2f7' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/><line x1='16' y1='24' x2='26' y2='24' stroke='%237aa2f7' stroke-width='2.5' stroke-linecap='round'/></svg>" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5/css/xterm.css" />
+  <style>
+    /* ── Tokyo Night palette ── */
+    :root {
+      --bg:        #1a1b26;
+      --bg2:       #16161e;
+      --surface:   #24283b;
+      --surface2:  #2f3549;
+      --border:    #292e42;
+      --fg:        #c0caf5;
+      --fg-dim:    #9aa5ce;
+      --muted:     #565f89;
+      --accent:    #7aa2f7;
+      --accent2:   #2ac3de;
+      --green:     #9ece6a;
+      --yellow:    #e0af68;
+      --red:       #f7768e;
+      --purple:    #bb9af7;
+      --sidebar-w: 52px;
+      --tabbar-h:  40px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%;
+      background: var(--bg2);
+      color: var(--fg);
+      font-family: 'Inter', sans-serif;
+      font-size: 14px;
+      overflow: hidden;
+    }
+
+    /* ── App layout ── */
+    #app {
+      display: flex;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    /* ── Sidebar ── */
+    #sidebar {
+      width: var(--sidebar-w);
+      background: var(--bg2);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 12px 0;
+      gap: 4px;
+      flex-shrink: 0;
+      z-index: 10;
+    }
+
+    .sidebar-logo {
+      width: 32px;
+      height: 32px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 8px;
+      color: var(--accent);
+      font-family: 'JetBrains Mono', monospace;
+      font-weight: 600;
+      font-size: 18px;
+      letter-spacing: -1px;
+    }
+
+    .sidebar-btn {
+      width: 36px;
+      height: 36px;
+      border-radius: 8px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.15s, color 0.15s;
+      position: relative;
+    }
+    .sidebar-btn:hover { background: var(--surface); color: var(--fg-dim); }
+    .sidebar-btn.active { background: var(--surface2); color: var(--accent); }
+
+    .sidebar-btn svg { width: 18px; height: 18px; }
+
+    .sidebar-spacer { flex: 1; }
+
+    /* ── Main content ── */
+    #content {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* ── Views ── */
+    .view { display: none; flex: 1; overflow: hidden; flex-direction: column; }
+    .view.active { display: flex; }
+
+    /* ── Terminal view ── */
+    #view-terminal { background: var(--bg); }
+
+    #tab-bar {
+      height: var(--tabbar-h);
+      background: var(--bg2);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      padding: 0 8px;
+      gap: 2px;
+      overflow-x: auto;
+      flex-shrink: 0;
+    }
+    #tab-bar::-webkit-scrollbar { height: 2px; }
+    #tab-bar::-webkit-scrollbar-thumb { background: var(--border); }
+
+    .tab {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px 0 12px;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-family: 'JetBrains Mono', monospace;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      border: 1px solid transparent;
+      transition: background 0.1s, color 0.1s;
+      user-select: none;
+    }
+    .tab:hover { background: var(--surface); color: var(--fg-dim); }
+    .tab.active { background: var(--surface); color: var(--fg); border-color: var(--border); }
+
+    .tab-close {
+      width: 14px;
+      height: 14px;
+      border-radius: 3px;
+      border: none;
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      font-size: 11px;
+      line-height: 1;
+      padding: 0;
+    }
+    .tab:hover .tab-close,
+    .tab.active .tab-close { opacity: 0.6; }
+    .tab-close:hover { opacity: 1 !important; color: var(--red); }
+
+    #btn-new-tab {
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px dashed var(--border);
+      background: transparent;
+      color: var(--muted);
+      font-size: 18px;
+      line-height: 1;
+      cursor: pointer;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.1s, color 0.1s, border-color 0.1s;
+    }
+    #btn-new-tab:hover {
+      background: var(--surface);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    #terminal-area {
+      flex: 1;
+      min-height: 0;
+      position: relative;
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    .term-pane {
+      position: absolute;
+      inset: 0;
+      display: none;
+      padding: 4px;
+    }
+    .term-pane.active { display: block; }
+
+    /* xterm overrides */
+    .term-pane .xterm { height: 100%; }
+    .term-pane .xterm-viewport { overflow-y: auto !important; }
+    .term-pane .xterm-screen { cursor: text; }
+
+    /* ── Hosts view ── */
+    #view-hosts {
+      background: var(--bg);
+      overflow-y: auto;
+    }
+
+    .view-header {
+      padding: 24px 32px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .view-header h1 {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--fg);
+    }
+    .view-header p {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .btn-primary {
+      height: 32px;
+      padding: 0 16px;
+      border-radius: 6px;
+      border: none;
+      background: var(--accent);
+      color: var(--bg2);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      transition: opacity 0.15s;
+    }
+    .btn-primary:hover { opacity: 0.85; }
+
+    .btn-ghost {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--fg-dim);
+      font-size: 13px;
+      cursor: pointer;
+      transition: background 0.1s;
+    }
+    .btn-ghost:hover { background: var(--surface); }
+
+    .btn-danger {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: 1px solid var(--red);
+      background: transparent;
+      color: var(--red);
+      font-size: 13px;
+      cursor: pointer;
+      transition: background 0.1s;
+    }
+    .btn-danger:hover { background: rgba(247,118,142,0.1); }
+
+    #hosts-container {
+      padding: 24px 32px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+      gap: 12px;
+      align-content: start;
+    }
+
+    .host-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.15s;
+    }
+    .host-card:hover { border-color: var(--surface2); }
+
+    .host-card-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .host-label {
+      font-weight: 600;
+      font-size: 14px;
+      color: var(--fg);
+    }
+    .host-addr {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .host-badge {
+      height: 20px;
+      padding: 0 8px;
+      border-radius: 4px;
+      background: rgba(122,162,247,0.12);
+      color: var(--accent);
+      font-size: 11px;
+      font-family: 'JetBrains Mono', monospace;
+      display: flex;
+      align-items: center;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .host-card-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    /* ── Empty state ── */
+    .empty-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 80px 32px;
+      text-align: center;
+      color: var(--muted);
+      grid-column: 1 / -1;
+    }
+    .empty-state svg { opacity: 0.3; }
+    .empty-state h3 { font-size: 15px; color: var(--fg-dim); }
+    .empty-state p { font-size: 13px; max-width: 320px; }
+
+    /* ── Modal ── */
+    #modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.6);
+      z-index: 100;
+      align-items: center;
+      justify-content: center;
+    }
+    #modal-overlay.open { display: flex; }
+
+    #modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      width: 440px;
+      max-width: calc(100vw - 32px);
+      padding: 24px;
+    }
+
+    #modal h2 {
+      font-size: 15px;
+      font-weight: 600;
+      margin-bottom: 20px;
+      color: var(--fg);
+    }
+
+    .form-group {
+      margin-bottom: 14px;
+    }
+    .form-group label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 6px;
+      font-weight: 500;
+    }
+    .form-group input {
+      width: 100%;
+      height: 36px;
+      padding: 0 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--fg);
+      font-size: 13px;
+      font-family: 'JetBrains Mono', monospace;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    .form-group input:focus { border-color: var(--accent); }
+    .form-group input::placeholder { color: var(--muted); }
+
+    .form-row { display: grid; grid-template-columns: 1fr 80px; gap: 10px; }
+
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 20px;
+    }
+
+    /* ── Mobile bottom nav (replaces sidebar on mobile) ── */
+    #mobile-nav {
+      display: none;
+      position: fixed;
+      bottom: 0; left: 0; right: 0;
+      height: 52px;
+      background: var(--bg2);
+      border-top: 1px solid var(--border);
+      z-index: 60;
+      flex-direction: row;
+      align-items: stretch;
+      padding-bottom: env(safe-area-inset-bottom);
+    }
+    .mob-nav-btn {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 10px;
+      font-family: 'Inter', sans-serif;
+      cursor: pointer;
+      transition: color 0.15s;
+    }
+    .mob-nav-btn svg { width: 20px; height: 20px; }
+    .mob-nav-btn.active { color: var(--accent); }
+    .mob-nav-btn span { font-size: 10px; }
+
+    /* ── Keyboard accessory bar (Termius-style) ── */
+    #kbd-bar {
+      display: none;
+      position: fixed;
+      left: 0; right: 0;
+      bottom: 0;
+      z-index: 200;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      flex-direction: row;
+      align-items: center;
+      gap: 2px;
+      padding: 4px 6px;
+      padding-bottom: max(4px, env(safe-area-inset-bottom));
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+    #kbd-bar::-webkit-scrollbar { display: none; }
+
+    .kb-btn {
+      flex-shrink: 0;
+      min-width: 36px;
+      height: 36px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface2);
+      color: var(--fg);
+      font-size: 12px;
+      font-family: 'JetBrains Mono', monospace;
+      cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      white-space: nowrap;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+    .kb-btn:active { background: var(--border); }
+    .kb-btn.ctrl-armed { background: var(--accent); color: var(--bg2); border-color: var(--accent); }
+
+    /* font-size pill */
+    #kb-fontsize {
+      display: flex; align-items: center; gap: 4px;
+      margin-left: auto;
+      flex-shrink: 0;
+    }
+    #kb-fontsize button {
+      width: 28px; height: 28px;
+      border-radius: 50%;
+      border: 1px solid var(--border);
+      background: var(--surface2);
+      color: var(--fg); font-size: 16px; cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #kb-fontsize span { font-size: 11px; color: var(--muted); min-width: 24px; text-align: center; }
+
+    @media (max-width: 768px) {
+      #sidebar     { display: none; }
+      #mobile-nav  { display: flex; }
+      #app         { padding-bottom: 52px; }
+
+      /* tab bar scrollable on mobile */
+      #tab-bar { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+      #tab-bar::-webkit-scrollbar { display: none; }
+    }
+  </style>
+</head>
+<body>
+
+<div id="app">
+  <!-- Sidebar -->
+  <nav id="sidebar">
+    <div class="sidebar-logo">⌁</div>
+
+    <button class="sidebar-btn active" data-view="terminal" title="Terminal">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="4 17 10 11 4 5"/>
+        <line x1="12" y1="19" x2="20" y2="19"/>
+      </svg>
+    </button>
+
+    <button class="sidebar-btn" data-view="hosts" title="Hosts">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="2" width="20" height="8" rx="2"/>
+        <rect x="2" y="14" width="20" height="8" rx="2"/>
+        <line x1="6" y1="6" x2="6.01" y2="6"/>
+        <line x1="6" y1="18" x2="6.01" y2="18"/>
+      </svg>
+    </button>
+
+    <div class="sidebar-spacer"></div>
+  </nav>
+
+  <!-- Main content -->
+  <div id="content">
+
+    <!-- Terminal view -->
+    <div id="view-terminal" class="view active">
+      <div id="tab-bar">
+        <button id="btn-new-tab" title="New tab (Ctrl+Shift+T)">+</button>
+      </div>
+      <div id="terminal-area"></div>
+    </div>
+
+    <!-- Hosts view -->
+    <div id="view-hosts" class="view">
+      <div class="view-header">
+        <div>
+          <h1>Hosts</h1>
+          <p>SSH servers available to Conduit and connected agents</p>
+        </div>
+        <button class="btn-primary" id="btn-add-host">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+          </svg>
+          Add host
+        </button>
+      </div>
+      <div id="hosts-container">
+        <div class="empty-state">
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+            <rect x="2" y="2" width="20" height="8" rx="2"/>
+            <rect x="2" y="14" width="20" height="8" rx="2"/>
+          </svg>
+          <h3>No hosts yet</h3>
+          <p>Add your first SSH host to start connecting from the terminal or via the MCP tools.</p>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<!-- Host form modal -->
+<div id="modal-overlay">
+  <div id="modal">
+    <h2 id="modal-title">Add host</h2>
+    <form id="host-form" autocomplete="off">
+      <input type="hidden" id="host-id" />
+      <div class="form-group">
+        <label>Label</label>
+        <input id="host-label" type="text" placeholder="My server" required />
+      </div>
+      <div class="form-group">
+        <div class="form-row">
+          <div class="form-group" style="margin-bottom:0">
+            <label>Host / IP</label>
+            <input id="host-host" type="text" placeholder="192.168.1.1" required />
+          </div>
+          <div class="form-group" style="margin-bottom:0">
+            <label>Port</label>
+            <input id="host-port" type="number" value="22" min="1" max="65535" required />
+          </div>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>Username</label>
+        <input id="host-user" type="text" placeholder="root" required />
+      </div>
+      <div class="form-group">
+        <label>SSH key path <span style="color:var(--muted)">(optional)</span></label>
+        <input id="host-key" type="text" placeholder="/root/.ssh/id_ed25519" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn-ghost" id="modal-cancel">Cancel</button>
+        <button type="submit" class="btn-primary" id="modal-save">Save host</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Mobile bottom nav -->
+<nav id="mobile-nav">
+  <button class="mob-nav-btn active" data-view="terminal">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>
+    </svg>
+    <span>Terminal</span>
+  </button>
+  <button class="mob-nav-btn" data-view="hosts">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/>
+      <line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>
+    </svg>
+    <span>Hosts</span>
+  </button>
+  <button class="mob-nav-btn" id="mob-new-tab">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+      <circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/>
+    </svg>
+    <span>New tab</span>
+  </button>
+</nav>
+
+<!-- Keyboard accessory bar (Termius-style, tracks software keyboard) -->
+<div id="kbd-bar">
+  <button class="kb-btn" id="kb-ctrl">Ctrl</button>
+  <button class="kb-btn" data-seq="\t">Tab</button>
+  <button class="kb-btn" data-seq="\x1b">Esc</button>
+  <button class="kb-btn" data-seq="\x1b[A">↑</button>
+  <button class="kb-btn" data-seq="\x1b[B">↓</button>
+  <button class="kb-btn" data-seq="\x1b[D">←</button>
+  <button class="kb-btn" data-seq="\x1b[C">→</button>
+  <button class="kb-btn" data-seq="\x1b[H">Home</button>
+  <button class="kb-btn" data-seq="\x1b[F">End</button>
+  <button class="kb-btn" data-seq="\x7f">Del</button>
+  <button class="kb-btn" data-seq="|">|</button>
+  <button class="kb-btn" data-seq="/">/ </button>
+  <button class="kb-btn" data-seq="~">~</button>
+  <button class="kb-btn" data-seq="-">-</button>
+  <button class="kb-btn" data-action="paste">Paste</button>
+  <div id="kb-fontsize">
+    <button id="kb-font-down">−</button>
+    <span id="kb-font-label">14</span>
+    <button id="kb-font-up">+</button>
+  </div>
+</div>
+
+<!-- Runtime config written by entrypoint.sh (404 in dev → defaults below) -->
+<script src="/config.js"></script>
+<script type="module">
+import { Terminal } from 'https://cdn.jsdelivr.net/npm/@xterm/xterm@5/+esm';
+import { FitAddon }  from 'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10/+esm';
+import { WebLinksAddon } from 'https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11/+esm';
+import { WebglAddon }    from 'https://cdn.jsdelivr.net/npm/@xterm/addon-webgl@0.18/+esm';
+
+// ── Config ──
+const MAX_SLOTS = Number(window.MAX_SLOTS) || 10;
+const MCP_API   = window.MCP_API_URL || 'https://nigbati.d4rkcyber.com';
+
+const THEME = {
+  background:  '#1a1b26',
+  foreground:  '#c0caf5',
+  cursor:      '#c0caf5',
+  cursorAccent:'#1a1b26',
+  selectionBackground: 'rgba(122,162,247,0.25)',
+  black:   '#15161e', brightBlack:   '#414868',
+  red:     '#f7768e', brightRed:     '#f7768e',
+  green:   '#9ece6a', brightGreen:   '#9ece6a',
+  yellow:  '#e0af68', brightYellow:  '#ff9e64',
+  blue:    '#7aa2f7', brightBlue:    '#7aa2f7',
+  magenta: '#bb9af7', brightMagenta: '#bb9af7',
+  cyan:    '#2ac3de', brightCyan:    '#2ac3de',
+  white:   '#a9b1d6', brightWhite:   '#c0caf5',
+};
+
+// ── State ──
+const tabs = [];
+let activeTabId  = null;
+let nextTabNum   = 1;
+let editingHostId = null;
+let hostsCache   = [];
+
+// ── View switching ──
+document.querySelectorAll('.sidebar-btn[data-view]').forEach(btn => {
+  btn.addEventListener('click', () => switchView(btn.dataset.view));
+});
+function switchView(name) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.querySelectorAll('.sidebar-btn[data-view]').forEach(b => b.classList.remove('active'));
+  document.getElementById(`view-${name}`).classList.add('active');
+  document.querySelector(`.sidebar-btn[data-view="${name}"]`).classList.add('active');
+  if (name === 'terminal') activePane()?.fit?.fit();
+}
+
+// ── Terminal ──
+function activePane() { return tabs.find(t => t.id === activeTabId) || null; }
+
+function makeTerm(container) {
+  const term = new Terminal({
+    theme: THEME,
+    fontFamily: '"JetBrains Mono", "Cascadia Code", "Fira Code", monospace',
+    fontSize: 14,
+    lineHeight: 1.2,
+    cursorBlink: true,
+    cursorStyle: 'block',
+    scrollback: 10000,
+    allowProposedApi: true,
+    macOptionIsMeta: true,
+  });
+  const fit  = new FitAddon();
+  const links = new WebLinksAddon();
+  term.loadAddon(fit);
+  term.loadAddon(links);
+  try { term.loadAddon(new WebglAddon()); } catch {}
+  term.open(container);
+  fit.fit();
+  return { term, fit };
+}
+
+// ttyd WebSocket protocol:
+//   recv: '0'+JSON (auth/prefs) | '1'+data (output) | '2'+title
+//   send: '0'+JSON (auth)       | '1'+data (input)  | '2'+JSON (resize)
+function connectTtyd(slot, term, fit) {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const base  = MCP_API.replace(/^https?/, proto);
+  const url   = `${base}/ttyd/${slot}/ws`;
+
+  let ws;
+  let dead = false;
+
+  function connect() {
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+
+    ws.onopen = () => {
+      ws.send('0' + JSON.stringify({ AuthToken: '' }));
+      const { cols, rows } = term;
+      ws.send('2' + JSON.stringify({ columns: cols, rows }));
+    };
+
+    ws.onmessage = ({ data }) => {
+      if (typeof data === 'string') {
+        const type = data[0], payload = data.slice(1);
+        if (type === '1') term.write(payload);
+      } else {
+        // binary frame — raw output
+        term.write(new Uint8Array(data));
+      }
+    };
+
+    ws.onclose = () => {
+      if (!dead) {
+        term.writeln('\r\n\x1b[33m[conduit] disconnected — reconnecting…\x1b[0m');
+        setTimeout(connect, 2000);
+      }
+    };
+
+    ws.onerror = () => ws.close();
+  }
+
+  connect();
+
+  // keyboard → ttyd
+  term.onData(d => ws?.readyState === 1 && ws.send('1' + d));
+
+  // resize → ttyd + fit
+  const ro = new ResizeObserver(() => {
+    fit.fit();
+    if (ws?.readyState === 1) {
+      ws.send('2' + JSON.stringify({ columns: term.cols, rows: term.rows }));
+    }
+  });
+  ro.observe(term.element.closest('.term-pane'));
+
+  return {
+    dispose() {
+      dead = true;
+      ro.disconnect();
+      ws?.close();
+    }
+  };
+}
+
+function openTab() {
+  const usedSlots = tabs.map(t => t.slot);
+  let slot = null;
+  for (let i = 1; i <= MAX_SLOTS; i++) {
+    if (!usedSlots.includes(i)) { slot = i; break; }
+  }
+  if (!slot) { alert(`Maximum ${MAX_SLOTS} tabs open. Close one first.`); return; }
+
+  const id    = `tab-${Date.now()}`;
+  const label = `shell ${nextTabNum++}`;
+
+  const pane = document.createElement('div');
+  pane.id        = `pane-${id}`;
+  pane.className = 'term-pane';
+  document.getElementById('terminal-area').appendChild(pane);
+
+  const { term, fit } = makeTerm(pane);
+  const conn = connectTtyd(slot, term, fit);
+
+  // tap terminal on mobile → focus (brings up keyboard)
+  pane.addEventListener('touchend', () => term.focus(), { passive: true });
+
+  tabs.push({ id, slot, label, term, fit, conn, pane });
+  attachKbdBarToTab({ term });
+  renderTabs();
+  switchTab(id);
+}
+
+function closeTab(id) {
+  const idx = tabs.findIndex(t => t.id === id);
+  if (idx === -1) return;
+  const { conn, term, pane } = tabs[idx];
+  conn.dispose();
+  term.dispose();
+  pane.remove();
+  tabs.splice(idx, 1);
+  if (activeTabId === id) {
+    activeTabId = null;
+    if (tabs.length) switchTab(tabs[Math.max(0, idx - 1)].id);
+  }
+  renderTabs();
+}
+
+function switchTab(id) {
+  activeTabId = id;
+  document.querySelectorAll('.term-pane').forEach(p => p.classList.remove('active'));
+  const tab = tabs.find(t => t.id === id);
+  if (!tab) return;
+  tab.pane.classList.add('active');
+  tab.fit.fit();
+  tab.term.focus();
+  renderTabs();
+}
+
+function renderTabs() {
+  const bar    = document.getElementById('tab-bar');
+  const addBtn = document.getElementById('btn-new-tab');
+  bar.querySelectorAll('.tab').forEach(t => t.remove());
+  tabs.forEach(tab => {
+    const el = document.createElement('div');
+    el.className  = 'tab' + (tab.id === activeTabId ? ' active' : '');
+    el.dataset.id = tab.id;
+    el.innerHTML  = `<span>${tab.label}</span><button class="tab-close" title="Close">✕</button>`;
+    el.addEventListener('click', e => { if (!e.target.closest('.tab-close')) switchTab(tab.id); });
+    el.querySelector('.tab-close').addEventListener('click', e => { e.stopPropagation(); closeTab(tab.id); });
+    bar.insertBefore(el, addBtn);
+  });
+}
+
+document.getElementById('btn-new-tab').addEventListener('click', openTab);
+
+// Keyboard shortcuts
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey && e.shiftKey && e.key === 'T') { e.preventDefault(); openTab(); }
+  if (e.ctrlKey && e.shiftKey && e.key === 'W') { e.preventDefault(); if (activeTabId) closeTab(activeTabId); }
+  if (e.ctrlKey && e.key >= '1' && e.key <= '9') {
+    const t = tabs[parseInt(e.key) - 1];
+    if (t) { e.preventDefault(); switchTab(t.id); }
+  }
+});
+
+// ── Hosts ──
+async function loadHosts() {
+  try {
+    const r = await fetch(`${MCP_API}/api/hosts`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const { hosts } = await r.json();
+    hostsCache = hosts || [];
+    renderHosts(hostsCache);
+  } catch {
+    hostsCache = [];
+    renderHosts([]);
+  }
+}
+
+function renderHosts(hosts) {
+  const container = document.getElementById('hosts-container');
+  if (!hosts.length) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+          <rect x="2" y="2" width="20" height="8" rx="2"/>
+          <rect x="2" y="14" width="20" height="8" rx="2"/>
+        </svg>
+        <h3>No hosts yet</h3>
+        <p>Add your first SSH host to start connecting from the terminal or via the MCP tools.</p>
+      </div>`;
+    return;
+  }
+  container.innerHTML = hosts.map(h => `
+    <div class="host-card" data-id="${esc(h.id)}">
+      <div class="host-card-header">
+        <div>
+          <div class="host-label">${esc(h.label)}</div>
+          <div class="host-addr">${esc(h.user)}@${esc(h.host)}:${h.port}</div>
+        </div>
+        <div class="host-badge">${h.keyPath ? '🔑 key' : '🔒 pass'}</div>
+      </div>
+      <div class="host-card-actions">
+        <button class="btn-ghost" data-action="open">Open terminal</button>
+        <button class="btn-ghost" data-action="edit">Edit</button>
+        <button class="btn-danger" data-action="delete">Delete</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function esc(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+document.getElementById('hosts-container').addEventListener('click', e => {
+  const btn  = e.target.closest('button[data-action]');
+  if (!btn) return;
+  const id   = btn.closest('.host-card')?.dataset.id;
+  const host = hostsCache.find(h => h.id === id);
+  if (!host) return;
+  if (btn.dataset.action === 'open')   { switchView('terminal'); openTab(); }
+  if (btn.dataset.action === 'edit')   showHostForm(host);
+  if (btn.dataset.action === 'delete') deleteHost(host.id);
+});
+
+function showHostForm(host) {
+  editingHostId = host?.id || null;
+  document.getElementById('modal-title').textContent = host ? 'Edit host' : 'Add host';
+  document.getElementById('host-id').value    = host?.id      || '';
+  document.getElementById('host-label').value = host?.label   || '';
+  document.getElementById('host-host').value  = host?.host    || '';
+  document.getElementById('host-port').value  = host?.port    || 22;
+  document.getElementById('host-user').value  = host?.user    || '';
+  document.getElementById('host-key').value   = host?.keyPath || '';
+  document.getElementById('modal-overlay').classList.add('open');
+  document.getElementById('host-label').focus();
+}
+
+document.getElementById('btn-add-host').addEventListener('click', () => showHostForm(null));
+document.getElementById('modal-cancel').addEventListener('click', closeModal);
+document.getElementById('modal-overlay').addEventListener('click', e => {
+  if (e.target === document.getElementById('modal-overlay')) closeModal();
+});
+function closeModal() {
+  document.getElementById('modal-overlay').classList.remove('open');
+  document.getElementById('host-form').reset();
+  editingHostId = null;
+}
+
+document.getElementById('host-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const payload = {
+    label:   document.getElementById('host-label').value.trim(),
+    host:    document.getElementById('host-host').value.trim(),
+    port:    parseInt(document.getElementById('host-port').value) || 22,
+    user:    document.getElementById('host-user').value.trim(),
+    keyPath: document.getElementById('host-key').value.trim() || undefined,
+  };
+  try {
+    const url = editingHostId ? `${MCP_API}/api/hosts/${editingHostId}` : `${MCP_API}/api/hosts`;
+    await fetch(url, { method: editingHostId ? 'PUT' : 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+    closeModal();
+    loadHosts();
+  } catch (err) { alert('Failed to save host: ' + err.message); }
+});
+
+async function deleteHost(id) {
+  if (!confirm('Delete this host?')) return;
+  await fetch(`${MCP_API}/api/hosts/${id}`, { method: 'DELETE' });
+  loadHosts();
+}
+
+// ── Mobile bottom nav ──
+document.querySelectorAll('#mobile-nav .mob-nav-btn[data-view]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.mob-nav-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    switchView(btn.dataset.view);
+  });
+});
+document.getElementById('mob-new-tab').addEventListener('click', () => {
+  switchView('terminal');
+  openTab();
+  document.querySelectorAll('.mob-nav-btn').forEach(b => b.classList.remove('active'));
+  document.querySelector('.mob-nav-btn[data-view="terminal"]').classList.add('active');
+});
+
+// ── Keyboard accessory bar ──
+// tracks the software keyboard via visualViewport so it always sits above it
+let kbdBarVisible = false;
+let fontSize = 14;
+
+function updateKbdBarPos() {
+  const bar = document.getElementById('kbd-bar');
+  if (!kbdBarVisible) return;
+  if (window.visualViewport) {
+    const vv = window.visualViewport;
+    const kbHeight = window.innerHeight - (vv.offsetTop + vv.height);
+    bar.style.bottom = kbHeight > 10 ? `${kbHeight}px` : '0px';
+  }
+}
+
+function showKbdBar() {
+  if (window.innerWidth > 768) return;
+  kbdBarVisible = true;
+  document.getElementById('kbd-bar').style.display = 'flex';
+  updateKbdBarPos();
+}
+function hideKbdBar() {
+  kbdBarVisible = false;
+  document.getElementById('kbd-bar').style.display = '';
+}
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize',  updateKbdBarPos);
+  window.visualViewport.addEventListener('scroll',  updateKbdBarPos);
+}
+
+// show bar when xterm gets focus (keyboard appears), hide when it blurs
+function attachKbdBarToTab(tab) {
+  tab.term.textarea?.addEventListener('focus', showKbdBar);
+  tab.term.textarea?.addEventListener('blur',  () => setTimeout(hideKbdBar, 150));
+}
+
+// sticky Ctrl
+let ctrlArmed = false;
+const kbCtrl = document.getElementById('kb-ctrl');
+kbCtrl.addEventListener('click', () => {
+  const tab = tabs.find(t => t.id === activeTabId);
+  if (!tab) return;
+  ctrlArmed = !ctrlArmed;
+  kbCtrl.classList.toggle('ctrl-armed', ctrlArmed);
+  if (ctrlArmed) {
+    tab.term.textarea?.addEventListener('keydown', function handler(e) {
+      if (e.key?.length === 1) {
+        e.preventDefault();
+        tab.term.paste(String.fromCharCode(e.key.toUpperCase().charCodeAt(0) & 0x1f));
+      }
+      ctrlArmed = false;
+      kbCtrl.classList.remove('ctrl-armed');
+      tab.term.textarea?.removeEventListener('keydown', handler, true);
+    }, { capture: true, once: true });
+  }
+});
+
+// key / seq buttons
+document.querySelectorAll('#kbd-bar [data-seq]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const tab = tabs.find(t => t.id === activeTabId);
+    if (!tab) return;
+    // unescape escape sequences stored as JS string literals in data-seq
+    const raw = btn.dataset.seq;
+    const seq = raw.replace(/\\x([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+                   .replace(/\\t/g, '\t').replace(/\\r/g, '\r').replace(/\\n/g, '\n')
+                   .replace(/\\x1b/gi, '\x1b');
+    tab.term.paste(seq);
+    tab.term.focus();
+  });
+});
+
+document.querySelector('#kbd-bar [data-action="paste"]').addEventListener('click', async () => {
+  const tab = tabs.find(t => t.id === activeTabId);
+  if (!tab) return;
+  try { tab.term.paste(await navigator.clipboard.readText()); } catch {}
+  tab.term.focus();
+});
+
+// font size controls
+function setFontSize(n) {
+  fontSize = Math.max(9, Math.min(24, n));
+  document.getElementById('kb-font-label').textContent = fontSize;
+  tabs.forEach(t => { t.term.options.fontSize = fontSize; t.fit.fit(); });
+}
+document.getElementById('kb-font-up').addEventListener('click',   () => setFontSize(fontSize + 1));
+document.getElementById('kb-font-down').addEventListener('click', () => setFontSize(fontSize - 1));
+
+// ── Swipe to switch tabs (mobile) ──
+let swipeStartX = 0, swipeStartY = 0;
+document.getElementById('terminal-area').addEventListener('touchstart', e => {
+  swipeStartX = e.touches[0].clientX;
+  swipeStartY = e.touches[0].clientY;
+}, { passive: true });
+document.getElementById('terminal-area').addEventListener('touchend', e => {
+  const dx = e.changedTouches[0].clientX - swipeStartX;
+  const dy = e.changedTouches[0].clientY - swipeStartY;
+  if (Math.abs(dx) < 60 || Math.abs(dy) > Math.abs(dx) * 0.8) return;
+  const idx = tabs.findIndex(t => t.id === activeTabId);
+  if (dx < 0 && idx < tabs.length - 1) switchTab(tabs[idx + 1].id);
+  if (dx > 0 && idx > 0)              switchTab(tabs[idx - 1].id);
+}, { passive: true });
+
+// ── Pinch to zoom font size ──
+let pinchStartDist = 0, pinchStartSize = 14;
+document.getElementById('terminal-area').addEventListener('touchstart', e => {
+  if (e.touches.length === 2) {
+    pinchStartDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+    pinchStartSize = fontSize;
+  }
+}, { passive: true });
+document.getElementById('terminal-area').addEventListener('touchmove', e => {
+  if (e.touches.length !== 2) return;
+  const dist = Math.hypot(
+    e.touches[0].clientX - e.touches[1].clientX,
+    e.touches[0].clientY - e.touches[1].clientY
+  );
+  const scale = dist / pinchStartDist;
+  setFontSize(Math.round(pinchStartSize * scale));
+}, { passive: true });
+
+// ── Long press = copy selection ──
+let longPressTimer = null;
+document.getElementById('terminal-area').addEventListener('touchstart', e => {
+  if (e.touches.length !== 1) return;
+  longPressTimer = setTimeout(async () => {
+    const tab = tabs.find(t => t.id === activeTabId);
+    if (!tab) return;
+    const sel = tab.term.getSelection();
+    if (sel) {
+      await navigator.clipboard?.writeText(sel);
+      // brief visual flash
+      tab.pane.style.outline = '2px solid var(--accent)';
+      setTimeout(() => { tab.pane.style.outline = ''; }, 300);
+    }
+  }, 500);
+}, { passive: true });
+document.getElementById('terminal-area').addEventListener('touchmove',  () => clearTimeout(longPressTimer), { passive: true });
+document.getElementById('terminal-area').addEventListener('touchend',   () => clearTimeout(longPressTimer), { passive: true });
+
+// ── Two-finger tap = paste ──
+let twoFingerTapStart = 0;
+document.getElementById('terminal-area').addEventListener('touchstart', e => {
+  if (e.touches.length === 2) twoFingerTapStart = Date.now();
+}, { passive: true });
+document.getElementById('terminal-area').addEventListener('touchend', async e => {
+  if (e.changedTouches.length === 2 && Date.now() - twoFingerTapStart < 300) {
+    const tab = tabs.find(t => t.id === activeTabId);
+    if (!tab) return;
+    try { tab.term.paste(await navigator.clipboard.readText()); } catch {}
+  }
+}, { passive: true });
+
+// ── Init ──
+loadHosts();
+openTab();
+</script>
+</body>
+</html>
