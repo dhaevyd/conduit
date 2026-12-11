@@ -323,8 +323,9 @@
     .host-badge {
       height: 20px;
       padding: 0 8px;
-      border-radius: 4px;
-      background: rgba(122,162,247,0.12);
+      border-radius: 6px;
+      background: rgba(122,162,247,0.1);
+      border: 1px solid rgba(122,162,247,0.2);
       color: var(--accent);
       font-size: 11px;
       font-family: 'JetBrains Mono', monospace;
@@ -333,6 +334,36 @@
       white-space: nowrap;
       flex-shrink: 0;
     }
+
+    /* Status pill: a live dot + label, same visual language as the badge but
+       colored by reachability instead of a fixed accent. Starts "checking"
+       (muted, pulsing) until the ping response comes back. */
+    .status-pill {
+      height: 20px;
+      padding: 0 8px 0 6px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-family: 'JetBrains Mono', monospace;
+      white-space: nowrap;
+      flex-shrink: 0;
+      background: rgba(255,255,255,0.04);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .status-dot {
+      width: 6px; height: 6px; border-radius: 50%;
+      background: var(--muted);
+      flex-shrink: 0;
+    }
+    .status-pill[data-state="checking"] .status-dot { animation: pulse 1.2s ease-in-out infinite; }
+    .status-pill[data-state="up"]   { background: rgba(158,206,106,0.1); border-color: rgba(158,206,106,0.25); color: var(--green); }
+    .status-pill[data-state="up"]   .status-dot { background: var(--green); }
+    .status-pill[data-state="down"] { background: rgba(247,118,142,0.1); border-color: rgba(247,118,142,0.25); color: var(--red); }
+    .status-pill[data-state="down"] .status-dot { background: var(--red); }
+    @keyframes pulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
 
     .host-card-actions {
       display: flex;
@@ -968,7 +999,12 @@ function renderHosts(hosts) {
           <div class="host-label">${esc(h.label)}</div>
           <div class="host-addr">${esc(h.user)}@${esc(h.host)}:${h.port}</div>
         </div>
-        <div class="host-badge">${h.keyPath ? '🔑 key' : '🔒 pass'}</div>
+        <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px;">
+          <div class="host-badge">${h.keyPath ? '🔑 key' : '🔒 pass'}</div>
+          <div class="status-pill" data-state="checking" data-ping-id="${esc(h.id)}">
+            <span class="status-dot"></span><span class="status-text">checking</span>
+          </div>
+        </div>
       </div>
       <div class="host-card-actions">
         <button class="btn-ghost" data-action="open">Open terminal</button>
@@ -977,6 +1013,26 @@ function renderHosts(hosts) {
       </div>
     </div>
   `).join('');
+  pingHosts(hosts);
+}
+
+// Fires a lightweight TCP-reachability check per host and updates its status
+// pill in place. Run in parallel but each request is independently bounded
+// server-side, so one unreachable host never holds up the others.
+async function pingHosts(hosts) {
+  await Promise.all(hosts.map(async (h) => {
+    const pill = document.querySelector(`.status-pill[data-ping-id="${CSS.escape(h.id)}"]`);
+    if (!pill) return;
+    try {
+      const r = await fetch(`${MCP_API}/api/hosts/${encodeURIComponent(h.id)}/ping`, { headers: authHeaders() });
+      const data = await r.json();
+      pill.dataset.state = data.reachable ? 'up' : 'down';
+      pill.querySelector('.status-text').textContent = data.reachable ? `up · ${data.latencyMs}ms` : 'unreachable';
+    } catch {
+      pill.dataset.state = 'down';
+      pill.querySelector('.status-text').textContent = 'unreachable';
+    }
+  }));
 }
 
 function esc(s) {

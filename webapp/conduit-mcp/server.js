@@ -19,6 +19,7 @@ import { startBackgroundJob, jobStatus, jobOutput, stopJob, listJobs } from './j
 import { shellOpen, shellRun, shellClose, listShells } from './shell.js';
 import { audited, readAuditLog } from './audit.js';
 import { mutating, readOnly, AUTO_APPROVE } from './approval.js';
+import { pingHost } from './ping.js';
 
 const PORT   = Number(process.env.PORT || 8932);
 const SECRET = process.env.MCP_SECRET || '';
@@ -713,6 +714,16 @@ const httpServer = http.createServer(async (req, res) => {
         if (patch.password === undefined) { const { password, ...rest } = patch; return rest; }
         return patch;
       };
+
+      // GET /api/hosts/<id>/ping — plain TCP connect check, no credentials
+      // used. Lets the dashboard show a reachable/unreachable dot without
+      // spending an SSH handshake (and its auth attempt/lockout risk) just
+      // to render a status indicator.
+      if (req.method === 'GET' && id && parts[3] === 'ping') {
+        const host = loadHosts().find(h => h.id === id);
+        if (!host) return json({ error: 'Host not found' }, 404);
+        return json(await pingHost(host.host, host.port));
+      }
 
       if (req.method === 'GET' && !id)   return json({ hosts: redactAll(loadHosts()) });
       if (req.method === 'POST' && !id)  return json({ hosts: redactAll(addHost(JSON.parse(body))) });
