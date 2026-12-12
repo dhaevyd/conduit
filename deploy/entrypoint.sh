@@ -35,6 +35,7 @@ for i in $(seq 1 "$MAX_SLOTS"); do
   tmux new-session -d -s "tab-$i" 2>/dev/null || true
   ttyd \
     -p "$((TTYD_BASE + i))" \
+    -d "${TTYD_DEBUG:-7}" \
     -t "theme=${TTYD_THEME}" \
     -t "scrollback=10000" \
     -t "fontSize=14" \
