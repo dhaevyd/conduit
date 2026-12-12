@@ -397,6 +397,7 @@
       justify-content: center;
     }
     #modal-overlay.open { display: flex; }
+    #secret-overlay { display: none; }
     #secret-overlay.open { display: flex; }
 
     #modal {
@@ -648,6 +649,14 @@
         <label>SSH key path <span style="color:var(--muted)">(optional)</span></label>
         <input id="host-key" type="text" placeholder="/root/.ssh/id_ed25519" />
       </div>
+      <div class="form-group">
+        <label>Password <span style="color:var(--muted)">(optional, used if no key path)</span></label>
+        <input id="host-password" type="password" placeholder="" autocomplete="new-password" />
+        <p id="host-password-hint" style="font-size:11px; color:var(--muted); margin-top:4px;">Stored unencrypted in the hosts file. Prefer a key.</p>
+        <label id="host-clear-pw-wrap" style="display:none; font-size:12px; color:var(--muted); margin-top:6px; align-items:center; gap:6px;">
+          <input id="host-clear-pw" type="checkbox" /> Remove saved password
+        </label>
+      </div>
       <div class="modal-actions">
         <button type="button" class="btn-ghost" id="modal-cancel">Cancel</button>
         <button type="submit" class="btn-primary" id="modal-save">Save host</button>
@@ -657,7 +666,7 @@
 </div>
 
 <!-- Dashboard secret gate (separate from the MCP secret) -->
-<div id="secret-overlay" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:200; align-items:center; justify-content:center;">
+<div id="secret-overlay" style="position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:200; align-items:center; justify-content:center;">
   <div style="background:var(--surface); border:1px solid var(--border); border-radius:12px; width:380px; max-width:calc(100vw - 32px); padding:24px;">
     <h2 style="font-size:15px; font-weight:600; margin-bottom:8px; color:var(--fg);">Connect to Conduit</h2>
     <p style="font-size:12px; color:var(--muted); margin-bottom:16px;">Enter this instance's dashboard key to manage hosts.</p>
@@ -1000,7 +1009,7 @@ function renderHosts(hosts) {
           <div class="host-addr">${esc(h.user)}@${esc(h.host)}:${h.port}</div>
         </div>
         <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px;">
-          <div class="host-badge">${h.keyPath ? '🔑 key' : '🔒 pass'}</div>
+          <div class="host-badge">${h.keyPath ? '🔑 key' : h.hasPassword ? '🔒 pass' : '⚠ no auth'}</div>
           <div class="status-pill" data-state="checking" data-ping-id="${esc(h.id)}">
             <span class="status-dot"></span><span class="status-text">checking</span>
           </div>
@@ -1059,6 +1068,10 @@ function showHostForm(host) {
   document.getElementById('host-port').value  = host?.port    || 22;
   document.getElementById('host-user').value  = host?.user    || '';
   document.getElementById('host-key').value   = host?.keyPath || '';
+  document.getElementById('host-password').value = '';
+  document.getElementById('host-password').placeholder = host?.hasPassword ? 'Saved — leave blank to keep' : '';
+  document.getElementById('host-clear-pw').checked = false;
+  document.getElementById('host-clear-pw-wrap').style.display = host?.hasPassword ? 'flex' : 'none';
   document.getElementById('modal-overlay').classList.add('open');
   document.getElementById('host-label').focus();
 }
@@ -1081,12 +1094,22 @@ document.getElementById('host-form').addEventListener('submit', async e => {
     host:    document.getElementById('host-host').value.trim(),
     port:    parseInt(document.getElementById('host-port').value) || 22,
     user:    document.getElementById('host-user').value.trim(),
-    keyPath: document.getElementById('host-key').value.trim() || undefined,
+    // Empty string (not undefined) so clearing the key path on edit actually persists.
+    keyPath: document.getElementById('host-key').value.trim(),
   };
+  // Blank password keeps the stored one on edit; the checkbox explicitly clears it.
+  const pw = document.getElementById('host-password').value;
+  if (document.getElementById('host-clear-pw').checked) payload.password = '';
+  else if (pw) payload.password = pw;
   try {
     const url = editingHostId ? `${MCP_API}/api/hosts/${editingHostId}` : `${MCP_API}/api/hosts`;
     const r = await fetch(url, { method: editingHostId ? 'PUT' : 'POST', headers: authHeaders({'Content-Type':'application/json'}), body: JSON.stringify(payload) });
     if (r.status === 401) { showSecretForm('That key was rejected. Try again.'); return; }
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      alert('Could not save host: ' + (d.error || `HTTP ${r.status}`));
+      return; // keep the modal open so the user can fix it
+    }
     closeModal();
     loadHosts();
   } catch (err) { alert('Failed to save host: ' + err.message); }
@@ -1096,6 +1119,7 @@ async function deleteHost(id) {
   if (!confirm('Delete this host?')) return;
   const r = await fetch(`${MCP_API}/api/hosts/${id}`, { method: 'DELETE', headers: authHeaders() });
   if (r.status === 401) { showSecretForm('That key was rejected. Try again.'); return; }
+  if (!r.ok) { alert(`Could not delete host (HTTP ${r.status})`); return; }
   loadHosts();
 }
 
