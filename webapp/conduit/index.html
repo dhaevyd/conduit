@@ -862,11 +862,17 @@ function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
       }
     };
 
-    ws.onclose = () => {
-      if (!dead) {
-        term.writeln('\r\n\x1b[33m[conduit] disconnected — reconnecting…\x1b[0m');
-        setTimeout(connect, 2000);
+    ws.onclose = async () => {
+      if (dead) return;
+      // A closed socket is often a lost login rather than a network blip.
+      // If the session is gone, stop retrying and ask for the key instead.
+      if (!(await sessionActive())) {
+        term.writeln('\r\n\x1b[33m[conduit] not logged in — enter the dashboard key to reconnect.\x1b[0m');
+        showSecretForm('Log in to use terminals.');
+        return;
       }
+      term.writeln('\r\n\x1b[33m[conduit] disconnected — reconnecting…\x1b[0m');
+      setTimeout(connect, 2000);
     };
 
     ws.onerror = () => ws.close();
@@ -997,6 +1003,16 @@ document.addEventListener('keydown', e => {
 // The API is same-origin. Log in once with the dashboard key; the server sets
 // an HttpOnly session cookie, so the key is never kept in the page or storage.
 function authHeaders(extra = {}) { return extra; }
+
+// True when the browser holds a valid session cookie.
+async function sessionActive() {
+  try {
+    const r = await fetch(`${MCP_API}/api/session`, { credentials: 'same-origin' });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
 
 async function loadHosts() {
   try {
@@ -1176,6 +1192,7 @@ document.getElementById('secret-form').addEventListener('submit', async e => {
   }
   document.getElementById('secret-overlay').classList.remove('open');
   document.getElementById('secret-input').value = '';
+  if (!tabs.length) openTab();
   loadHosts();
 });
 
@@ -1357,8 +1374,16 @@ document.getElementById('terminal-area').addEventListener('touchend', async e =>
 }, { passive: true });
 
 // ── Init ──
-loadHosts();
-openTab();
+// Terminals need a session, so open the first tab only once we're logged in.
+async function startApp() {
+  if (await sessionActive()) {
+    openTab();
+    loadHosts();
+  } else {
+    showSecretForm();
+  }
+}
+startApp();
 </script>
 </body>
 </html>
