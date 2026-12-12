@@ -73,6 +73,7 @@ function showForm(host: Host | null) {
   input('forget-key').checked = false;
   $('#host-forget-key-wrap').hidden = !host?.hostKey;
   $('#host-fingerprint').textContent = host?.hostKey ? `Pinned key ${host.hostKey}` : '';
+  $('#host-error').textContent = '';
   $<HTMLDialogElement>('#host-dialog').showModal();
 }
 
@@ -90,6 +91,7 @@ export function initHosts(open: (host: Host) => void) {
   $('#host-cancel').addEventListener('click', () => dialog.close());
   $('#host-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    $('#host-error').textContent = '';
     const payload: Record<string, unknown> = {
       label: input('label').value.trim(),
       host: input('host').value.trim(),
@@ -104,6 +106,6 @@ export function initHosts(open: (host: Host) => void) {
       await api(editing ? `hosts/${encodeURIComponent(editing)}` : 'hosts', payload, editing ? 'PUT' : 'POST');
       dialog.close();
       loadHosts();
-    } catch (err) { toast(`Could not save: ${(err as Error).message}`, 'error'); }
+    } catch (err) { $('#host-error').textContent = `Could not save: ${(err as Error).message}`; }
   });
 }

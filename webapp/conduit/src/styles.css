@@ -126,6 +126,8 @@ dialog .stack { max-width: none; }
 #login-form { width: 100%; max-width: 360px; }
 #login-form h2 { font-size: 20px; }
 #login-error { color: var(--red); min-height: 21px; }
+.form-error { color: var(--red); overflow-wrap: anywhere; }
+.form-error:empty { display: none; }
 #toast { position: fixed; z-index: 300; right: 16px; bottom: 16px; max-width: min(440px, calc(100vw - 32px)); display: flex; align-items: center; gap: 12px; padding: 11px 14px; border-radius: 8px; border: 1px solid var(--line); border-left: 3px solid var(--green); background: var(--raised); overflow-wrap: anywhere; }
 #toast[data-kind=error] { border-left-color: var(--red); }
 #conn-banner { position: fixed; inset: 0 0 auto; z-index: 500; padding: 8px 14px; background: #7f1d1d; color: #fff; text-align: center; }
