@@ -25,7 +25,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MAX_SLOTS=10 \
     TTYD_BASE_PORT=7680 \
     HOSTS_FILE=/app/data/hosts.yaml \
-    AUDIT_LOG_FILE=/app/data/audit.log
+    AUDIT_LOG_FILE=/app/data/audit.log \
+    CONDUIT_DB=/app/data/conduit.db
 
 # Checksums are from the release's SHA256SUMS file.
 ARG TTYD_VERSION=1.7.7

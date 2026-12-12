@@ -18,9 +18,10 @@ import { k8sGet, k8sDescribe, k8sLogs, k8sRolloutRestart } from './k8s.js';
 import { startBackgroundJob, jobStatus, jobOutput, stopJob, listJobs } from './jobs.js';
 import { shellOpen, shellRun, shellClose, listShells } from './shell.js';
 import { audited, readAuditLog, auditLog, noteExit } from './audit.js';
-import { mutating, readOnly, gate, listApprovals, decideApproval, AUTO_APPROVE, DASHBOARD_APPROVAL } from './approval.js';
+import { mutating, readOnly, gate, listApprovals, decideApproval, approvalMode } from './approval.js';
 import { shQuote, operand, signalName, clampInt } from './util.js';
 import { pingHost } from './ping.js';
+import { handleAuth, currentUser, announceSetup } from './auth-routes.js';
 
 const PORT   = Number(process.env.PORT || 8932);
 const SECRET = process.env.MCP_SECRET || '';
@@ -53,49 +54,16 @@ function secretsMatch(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-// The REST API manages host credentials (passwords / key paths), so it needs
-// its own gate — a separate secret from MCP_SECRET, not shared with the
-// agent endpoint. Accept it via:
-//   Authorization: Bearer <secret>   (preferred)
-//   X-Conduit-Secret: <secret>       (fallback for simple clients)
-// Browser sessions: the web UI logs in once with the dashboard key and gets an
-// HttpOnly session cookie, so the key is never stored in the page or browser.
-// Sessions live in memory (a restart logs everyone out) and expire after 12h.
-const SESSION_COOKIE = 'conduit_session';
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const sessions = new Map(); // token -> expiresAt
-
-function parseCookies(req) {
-  const out = {};
-  for (const part of (req.headers.cookie || '').split(';')) {
-    const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
-  }
-  return out;
-}
-
-function sessionValid(req) {
-  const token = parseCookies(req)[SESSION_COOKIE];
-  if (!token) return false;
-  const exp = sessions.get(token);
-  if (!exp || exp < Date.now()) { sessions.delete(token); return false; }
-  return true;
-}
-
-function sessionCookie(req, token, maxAgeSec) {
-  const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
-  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${secure}`;
-}
-
-// Login throttle: at most 10 attempts per client per minute.
-const loginAttempts = new Map(); // ip -> { count, windowStart }
-function loginAllowed(ip) {
-  const now = Date.now();
-  for (const [k, v] of loginAttempts) if (now - v.windowStart > 60_000) loginAttempts.delete(k);
-  const rec = loginAttempts.get(ip) || { count: 0, windowStart: now };
-  rec.count += 1;
-  loginAttempts.set(ip, rec);
-  return rec.count <= 10;
+// The REST API manages host credentials, so every call needs either a logged-in
+// web session (accounts live in SQLite, see auth.js) or, for scripts and auth
+// proxies, DASHBOARD_SECRET in a header:
+//   Authorization: Bearer <secret>   or   X-Conduit-Secret: <secret>
+// It is deliberately a different secret from MCP_SECRET.
+function isAuthorized(req) {
+  if (currentUser(req)) return true;
+  const header = req.headers['authorization'] || '';
+  const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+  return secretsMatch(bearer, DASHBOARD_SECRET) || secretsMatch(req.headers['x-conduit-secret'] || '', DASHBOARD_SECRET);
 }
 
 // Browsers send Origin on cross-site requests and WebSocket upgrades. Only our
@@ -120,14 +88,6 @@ async function readBody(req, limit) {
 
 const MAX_MCP_BODY = clampInt(process.env.CONDUIT_MAX_BODY_BYTES, 16 * 1024 * 1024, 1024, 256 * 1024 * 1024);
 const MAX_API_BODY = 64 * 1024;
-
-function isAuthorized(req) {
-  if (sessionValid(req)) return true;
-  const auth = req.headers['authorization'] || '';
-  const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
-  const headerSecret = req.headers['x-conduit-secret'] || '';
-  return secretsMatch(bearer, DASHBOARD_SECRET) || secretsMatch(headerSecret, DASHBOARD_SECRET);
-}
 
 function getHost(id) {
   const hosts = loadHosts();
@@ -754,43 +714,16 @@ async function handle(req, res) {
   // No CORS headers are sent: the UI is same-origin, and other sites get nothing.
   if (parts[0] === 'api' && !originAllowed(req)) return json({ error: 'Cross-origin request refused' }, 403);
 
-  // Browser session endpoints used by the web UI.
-  if (parts[0] === 'api' && (parts[1] === 'login' || parts[1] === 'logout' || parts[1] === 'session')) {
-    if (parts[1] === 'session' && req.method === 'GET') {
-      // 200 when logged in, 401 otherwise. nginx uses this to guard /ttyd.
-      return isAuthorized(req) ? json({ authenticated: true }) : json({ authenticated: false }, 401);
-    }
-    if (parts[1] === 'logout' && req.method === 'POST') {
-      const token = parseCookies(req)[SESSION_COOKIE];
-      if (token) sessions.delete(token);
-      return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie(req, '', 0) });
-    }
-    if (parts[1] === 'login' && req.method === 'POST') {
-      // X-Real-IP is trusted only from the local nginx; anyone else could forge it.
-      const peer = req.socket.remoteAddress || 'unknown';
-      const local = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
-      const ip = (local && req.headers['x-real-ip']) || peer;
-      if (!loginAllowed(ip)) return json({ error: 'Too many attempts. Wait a minute.' }, 429);
-      const raw = await readBody(req, 4096);
-      let given = '';
-      try { given = JSON.parse(raw).secret || ''; } catch { /* handled below */ }
-      if (!secretsMatch(given, DASHBOARD_SECRET)) return json({ error: 'Wrong key' }, 401);
-      const now = Date.now();
-      for (const [t, exp] of sessions) if (exp < now) sessions.delete(t);
-      const token = crypto.randomBytes(32).toString('hex');
-      sessions.set(token, now + SESSION_TTL_MS);
-      return json({ ok: true }, 200, {
-        'Set-Cookie': sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000)),
-      });
-    }
-    res.writeHead(405).end();
-    return;
+  // nginx asks this before letting anyone near /ttyd.
+  if (parts[0] === 'api' && parts[1] === 'session' && req.method === 'GET') {
+    return isAuthorized(req) ? json({ authenticated: true }) : json({ authenticated: false }, 401);
   }
+  if (parts[0] === 'api' && await handleAuth(req, res, parts, { json, readBody })) return;
 
   // Dashboard approvals. Dashboard credentials only: never the MCP secret.
   if (parts[0] === 'api' && parts[1] === 'approvals') {
     if (!isAuthorized(req)) return json({ error: 'Unauthorized' }, 401);
-    if (req.method === 'GET' && !parts[2]) return json({ enabled: DASHBOARD_APPROVAL, requests: listApprovals() });
+    if (req.method === 'GET' && !parts[2]) return json({ enabled: approvalMode() === 'dashboard', requests: listApprovals() });
     if (req.method === 'POST' && parts[2]) {
       try {
         const { approve } = JSON.parse(await readBody(req, 4096));
@@ -895,5 +828,6 @@ httpServer.listen(PORT, '0.0.0.0', () => {
   console.log(`[conduit-mcp] listening on :${PORT}`);
   console.log(`[conduit-mcp] MCP endpoint: /mcp/<secret>`);
   console.log(`[conduit-mcp] REST: /api/hosts`);
-  console.log(`[conduit-mcp] approval: ${AUTO_APPROVE ? 'OFF (CONDUIT_AUTO_APPROVE)' : DASHBOARD_APPROVAL ? 'human, in the web UI' : 'confirm:true'}`);
+  announceSetup();
+  console.log(`[conduit-mcp] approval mode: ${approvalMode()}`);
 });

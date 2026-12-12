@@ -5,6 +5,7 @@
   "main": "server.js",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@simplewebauthn/server": "^13.3.3",
     "js-yaml": "^4.1.0",
     "ssh2": "^1.16.0",
     "zod": "^4.6.7"

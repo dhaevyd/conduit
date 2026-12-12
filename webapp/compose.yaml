@@ -7,13 +7,15 @@ services:
     restart: unless-stopped
     environment:
       MCP_SECRET: "${MCP_SECRET}"
-      # The key you type to log in to the web UI.
+      # API key for scripts or an auth proxy. People log in with an account.
       DASHBOARD_SECRET: "${DASHBOARD_SECRET}"
       # Encrypts saved host passwords at rest. Required before saving any host
       # password. Losing it makes stored passwords unrecoverable.
       CONDUIT_HOSTS_KEY: "${CONDUIT_HOSTS_KEY}"
       HOSTS_FILE: "/config/hosts.yaml"
       AUDIT_LOG_FILE: "/config/audit.log"
+      # Web UI accounts, sessions and passkeys (SQLite).
+      CONDUIT_DB: "/config/conduit.db"
       # "dashboard" = a human approves each state-changing call in the web UI.
       CONDUIT_APPROVAL: "${CONDUIT_APPROVAL:-}"
       CONDUIT_AUTO_APPROVE: "${CONDUIT_AUTO_APPROVE:-false}"

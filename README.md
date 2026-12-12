@@ -36,8 +36,8 @@ an MCP agent (and, separately, a human via a browser terminal) can manage them.
 | Mode | How to enable | Who approves |
 |---|---|---|
 | Confirm flag (default) | — | Nobody, necessarily: the call must carry `confirm: true`, which an agent can send itself. Rely on your MCP client's prompts: every tool carries `readOnlyHint` / `destructiveHint` annotations. |
-| Dashboard | `CONDUIT_APPROVAL=dashboard` | You, in the web UI. Each exact call (tool + arguments) is approved once, and the agent then repeats it. Requests expire after 10 minutes. |
-| None | `CONDUIT_AUTO_APPROVE=true` | Nobody. |
+| Dashboard | Settings page, or `CONDUIT_APPROVAL=dashboard` | You, in the web UI. Each exact call (tool + arguments) is approved once, and the agent then repeats it. Requests expire after 10 minutes. |
+| None | Settings page, or `CONDUIT_AUTO_APPROVE=true` | Nobody. |
 
 Dashboard mode needs the web UI open to see requests. It does not protect you
 from an agent that can run commands on the Conduit server itself or that knows
@@ -58,9 +58,11 @@ before starting the stack:
 | Variable | Required | Purpose |
 |---|---|---|
 | `MCP_SECRET` | yes | Path segment gating the MCP endpoint. Min 16 chars. |
-| `DASHBOARD_SECRET` | yes | Key you log in to the web UI with; also accepted by the REST API as `Authorization: Bearer`. Min 16 chars, different from `MCP_SECRET`. |
+| `DASHBOARD_SECRET` | yes | API key for scripts or an auth proxy, sent as `Authorization: Bearer` or `X-Conduit-Secret`. People log in with accounts instead. Min 16 chars, different from `MCP_SECRET`. |
 | `CONDUIT_HOSTS_KEY` | for passwords | Encrypts saved host passwords (AES-256-GCM). Generate with `openssl rand -base64 32`. Losing it makes them unrecoverable. |
-| `CONDUIT_APPROVAL` | no | `dashboard` for human approval (see above). |
+| `CONDUIT_DB` | no | SQLite file for accounts, sessions, passkeys and settings. |
+| `CONDUIT_SESSION_DAYS` | no | How long a login lasts (default 7). |
+| `CONDUIT_APPROVAL` | no | `confirm` or `dashboard`. Overrides the Settings page. |
 | `CONDUIT_AUTO_APPROVE` | no | `true` removes the gate. |
 | `CONDUIT_AUDIT_COMMANDS` | no | `false` keeps commands and scripts out of the audit log. |
 | `CONDUIT_ALLOWED_ORIGINS` | no | Extra browser origins, comma-separated. Only needed if your reverse proxy rewrites `Host`. |
@@ -89,13 +91,28 @@ cd webapp
 docker compose up -d --build --remove-orphans
 ```
 
-- Web UI: `http://<host>:${WEB_PORT:-3000}`, log in with `DASHBOARD_SECRET`.
+- Web UI: `http://<host>:${WEB_PORT:-3000}`, see Accounts below.
 - MCP: `http://<host>:${MCP_PORT:-8932}/mcp/<MCP_SECRET>`.
 - Put TLS in front of both if they leave a network you trust. The MCP secret is
   part of the URL, so keep it out of proxy access logs.
 
 Tests: `cd webapp/conduit-mcp && npm ci && npm test` (Linux; needs `bash`,
 `git` and `script`).
+
+## Accounts
+
+On first run, `docker logs <container>` shows a one-time setup code. Open the
+web UI, enter it, and choose a username and password. Passkeys are optional:
+add one under Settings, over HTTPS, using the site's domain name (not an IP).
+
+Settings also manages your password, signed-in devices, users and agent
+approval. Every user is a full administrator.
+
+Locked out? On the Docker host:
+
+```sh
+docker exec -it <container> node /app/reset-password.js <username>
+```
 
 ## Host inventory
 

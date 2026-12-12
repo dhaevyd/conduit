@@ -19,11 +19,12 @@ async function startServer(env) {
   const child = spawn('node', [fileURLToPath(new URL('../server.js', import.meta.url))], {
     env: { PATH: process.env.PATH, PORT: String(port), MCP_SECRET: MCP, DASHBOARD_SECRET: DASH,
       CONDUIT_HOSTS_KEY: 'k'.repeat(32), HOSTS_FILE: join(dir, 'hosts.yaml'),
-      AUDIT_LOG_FILE: join(dir, 'audit.log'), ...env },
+      AUDIT_LOG_FILE: join(dir, 'audit.log'), CONDUIT_DB: join(dir, 'conduit.db'), ...env },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
-  await new Promise(r => child.stdout.once('data', r));
-  return { child, base: `http://127.0.0.1:${port}` };
+  let log = '';
+  await new Promise(r => child.stdout.on('data', d => { log += d; if (log.includes('approval mode')) setTimeout(r, 100); }));
+  return { child, base: `http://127.0.0.1:${port}`, setupCode: log.match(/setup code (\w+)/)?.[1] };
 }
 
 const call = async (name, args) => (await client.callTool({ name, arguments: args })).content[0].text;
@@ -53,18 +54,8 @@ test('API needs a login, refuses other origins and sends no CORS headers', async
   assert.equal(ok.headers.get('access-control-allow-origin'), null);
 });
 
-test('login gives a session cookie that works', async () => {
-  const bad = await fetch(`${base}/api/login`, { method: 'POST', body: JSON.stringify({ secret: 'no' }) });
-  assert.equal(bad.status, 401);
-  const good = await fetch(`${base}/api/login`, { method: 'POST', body: JSON.stringify({ secret: DASH }) });
-  const cookie = good.headers.get('set-cookie');
-  assert.match(cookie, /HttpOnly; SameSite=Strict/);
-  const s = await fetch(`${base}/api/session`, { headers: { Cookie: cookie.split(';')[0] } });
-  assert.equal(s.status, 200);
-});
-
 test('oversized and malformed requests do not crash the server', async () => {
-  const big = await fetch(`${base}/api/login`, { method: 'POST', body: 'a'.repeat(100000) }).catch(() => null);
+  const big = await fetch(`${base}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: 'a'.repeat(100000) }).catch(() => null);
   assert.ok(big === null || big.status === 413);
   await fetch(`${base}/api/session`, { headers: { Cookie: 'conduit_session=%E0%A4%A' } });
   assert.equal((await fetch(`${base}/health`)).status, 200);
@@ -125,4 +116,72 @@ test('a corrupt hosts file is never overwritten', async () => {
     body: JSON.stringify({ label: 'new', host: 'h', user: 'u' }) });
   assert.equal(r.status, 400);
   assert.equal(readFileSync(join(dir, 'hosts.yaml'), 'utf8'), 'hosts: [oops\n');
+});
+
+// A second server with no approval variable, so the Settings page controls it.
+test('accounts: setup code, login, settings and users', async () => {
+  const s = await startServer({ CONDUIT_DB: join(dir, 'accounts.db'), HOSTS_FILE: join(dir, 'accounts-hosts.yaml') });
+  const send = (path, body, cookie, method = 'POST') => fetch(`${s.base}/api/${path}`, {
+    method, headers: { 'Content-Type': 'application/json', ...(cookie && { Cookie: cookie }) },
+    body: body && JSON.stringify(body),
+  });
+  const cookieOf = (r) => r.headers.get('set-cookie').split(';')[0];
+  const password = 'correct horse battery';
+  try {
+    assert.match(s.setupCode, /^[0-9a-f]{12}$/);
+    assert.equal((await send('setup', { code: 'nope', username: 'dami', password })).status, 401);
+    assert.equal((await send('setup', { code: s.setupCode, username: 'dami', password: 'short' })).status, 400);
+    const made = await send('setup', { code: s.setupCode, username: 'dami', password });
+    assert.match(made.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/);
+    assert.equal((await send('setup', { code: s.setupCode, username: 'eve', password })).status, 409);
+
+    assert.equal((await send('login', { username: 'dami', password: 'wrong password' })).status, 401);
+    const cookie = cookieOf(await send('login', { username: 'DAMI', password }));
+    assert.equal((await send('session', undefined, cookie, 'GET')).status, 200);
+    assert.equal((await send('hosts', undefined, cookie, 'GET')).status, 200);
+
+    // the API secret cannot manage accounts
+    assert.equal((await fetch(`${s.base}/api/account`, { headers: auth })).status, 401);
+
+    assert.equal((await send('account/approval', { mode: 'off', password: 'wrong password' }, cookie)).status, 403);
+    assert.equal((await send('account/approval', { mode: 'dashboard', password }, cookie)).status, 200);
+    const info = await (await send('account', undefined, cookie, 'GET')).json();
+    assert.deepEqual(info.approval, { mode: 'dashboard', locked: false });
+
+    assert.equal((await send('account/users', { username: 'two', newPassword: password, password }, cookie)).status, 200);
+    const users = (await (await send('account', undefined, cookie, 'GET')).json()).users;
+    const two = cookieOf(await send('login', { username: 'two', password }));
+    const del = (name) => send(`account/users/${users.find(u => u.username === name).id}`, { password }, cookie, 'DELETE');
+    assert.equal((await del('dami')).status, 400);
+    assert.equal((await del('two')).status, 200);
+    assert.equal((await send('session', undefined, two, 'GET')).status, 401, 'removed user is signed out');
+
+    assert.equal((await send('account/password', { current: password, next: 'another long one' }, cookie)).status, 200);
+    assert.equal((await send('session', undefined, cookie, 'GET')).status, 401, 'old session is gone');
+    assert.doesNotMatch(readFileSync(join(dir, 'accounts.db')).toString('latin1'), /correct horse|another long/);
+  } finally { s.child.kill(); }
+});
+
+test('sessions survive a restart', async () => {
+  const env = { CONDUIT_DB: join(dir, 'restart.db') };
+  let s = await startServer(env);
+  const made = await fetch(`${s.base}/api/setup`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: s.setupCode, username: 'dami', password: 'correct horse battery' }) });
+  const Cookie = made.headers.get('set-cookie').split(';')[0];
+  s.child.kill();
+  s = await startServer(env);
+  assert.equal((await fetch(`${s.base}/api/session`, { headers: { Cookie } })).status, 200);
+  assert.equal(s.setupCode, undefined, 'no setup code once an account exists');
+  s.child.kill();
+});
+
+test('repeated wrong passwords are throttled', async () => {
+  const s = await startServer({ CONDUIT_DB: join(dir, 'throttle.db') });
+  const codes = [];
+  for (let i = 0; i < 12; i += 1) {
+    codes.push((await fetch(`${s.base}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'x', password: 'guess' }) })).status);
+  }
+  s.child.kill();
+  assert.deepEqual([codes[9], codes[10]], [401, 429]);
 });

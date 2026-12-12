@@ -1,16 +1,30 @@
 import { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
+import { getSetting, setSetting } from './auth.js';
 
 // Three policies for tools that change state:
-//   default                      caller must pass confirm:true. This is a speed
-//                                bump, not an approval: the agent can send it
-//                                itself. Real prompting comes from the MCP
-//                                client, using the annotations set below.
-//   CONDUIT_APPROVAL=dashboard   a human must approve each exact call in the
-//                                web UI. Enforced here; confirm is ignored.
-//   CONDUIT_AUTO_APPROVE=true    no gate at all.
-export const AUTO_APPROVE = process.env.CONDUIT_AUTO_APPROVE === 'true';
-export const DASHBOARD_APPROVAL = !AUTO_APPROVE && process.env.CONDUIT_APPROVAL === 'dashboard';
+//   confirm    (default) the caller passes confirm:true. A speed bump, not an
+//              approval: the agent can send it itself. Real prompting comes from
+//              the MCP client, using the annotations set below.
+//   dashboard  a human approves each exact call in the web UI.
+//   off        no gate at all.
+// Set on the Settings page. CONDUIT_APPROVAL or CONDUIT_AUTO_APPROVE=true in the
+// environment override it and lock the setting.
+export const APPROVAL_MODES = ['confirm', 'dashboard', 'off'];
+const fromEnv = process.env.CONDUIT_AUTO_APPROVE === 'true' ? 'off'
+  : APPROVAL_MODES.includes(process.env.CONDUIT_APPROVAL) ? process.env.CONDUIT_APPROVAL : null;
+
+export const approvalLocked = () => fromEnv !== null;
+export const approvalMode = () => {
+  const saved = getSetting('approval_mode');
+  return fromEnv ?? (APPROVAL_MODES.includes(saved) ? saved : 'confirm');
+};
+export function setApprovalMode(mode) {
+  if (approvalLocked()) throw new Error('Approval mode is fixed by an environment variable');
+  if (!APPROVAL_MODES.includes(mode)) throw new Error('Unknown approval mode');
+  setSetting('approval_mode', mode);
+  requests.clear(); // nothing approved under the old mode carries over
+}
 
 const TTL_MS = 10 * 60 * 1000;
 const MAX_REQUESTS = 100;
@@ -37,8 +51,9 @@ function purge() {
 
 // Returns null when the call may proceed, otherwise the response to send back.
 export function gate(tool, args, description) {
-  if (AUTO_APPROVE) return null;
-  if (!DASHBOARD_APPROVAL) {
+  const mode = approvalMode();
+  if (mode === 'off') return null;
+  if (mode === 'confirm') {
     if (args.confirm === true) return null;
     return blocked(`CONFIRMATION REQUIRED: ${description}\n\n` +
       'This action changes state. Re-call this tool with confirm: true to proceed.');

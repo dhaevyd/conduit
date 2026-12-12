@@ -466,6 +466,26 @@
     }
     .approval div { display: flex; gap: 8px; justify-content: flex-end; }
 
+    /* ── Settings ── */
+    #view-settings { background: var(--bg); overflow-y: auto; }
+    #settings-body { padding: 24px 32px 80px; display: flex; flex-direction: column; gap: 16px; max-width: 720px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
+    .card h2 { font-size: 14px; margin-bottom: 4px; }
+    .card > p { font-size: 12px; color: var(--fg-dim); margin-bottom: 14px; }
+    .card input, .card select {
+      height: 34px; padding: 0 10px; background: var(--bg); color: var(--fg);
+      border: 1px solid var(--border); border-radius: 6px; font-size: 13px; min-width: 0;
+    }
+    .card form { display: flex; flex-wrap: wrap; gap: 8px; }
+    .card form input { flex: 1 1 180px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+           padding: 8px 0; border-top: 1px solid var(--border); font-size: 13px; }
+    .row span { min-width: 0; overflow-wrap: anywhere; }
+    .row small { display: block; color: var(--fg-dim); font-size: 11px; }
+    #settings-message { font-size: 13px; min-height: 18px; color: var(--green); }
+    #settings-message.error { color: var(--red); }
+    .btn-ghost[hidden], .form-group[hidden] { display: none; }
+
     /* ── Mobile bottom nav (replaces sidebar on mobile) ── */
     #mobile-nav {
       display: none;
@@ -589,6 +609,13 @@
     </button>
 
     <div class="sidebar-spacer"></div>
+
+    <button class="sidebar-btn" data-view="settings" title="Settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3"/>
+        <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/>
+      </svg>
+    </button>
   </nav>
 
   <!-- Main content -->
@@ -610,7 +637,6 @@
           <p>SSH servers available to Conduit and connected agents</p>
         </div>
         <div style="display:flex; gap:8px;">
-          <button class="btn-ghost" id="btn-logout">Log out</button>
           <button class="btn-primary" id="btn-add-host">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
               <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
@@ -628,6 +654,74 @@
           <h3>No hosts yet</h3>
           <p>Add your first SSH host to start connecting from the terminal or via the MCP tools.</p>
         </div>
+      </div>
+    </div>
+
+
+    <!-- Settings view -->
+    <div id="view-settings" class="view">
+      <div class="view-header">
+        <div>
+          <h1>Settings</h1>
+          <p id="settings-user"></p>
+        </div>
+        <button class="btn-ghost" id="btn-logout">Log out</button>
+      </div>
+      <div id="settings-body">
+        <p id="settings-message" role="status"></p>
+
+        <section class="card">
+          <h2>Password</h2>
+          <p>Changing it signs out your other devices.</p>
+          <form id="password-form">
+            <input type="password" name="current" placeholder="Current password" autocomplete="current-password" required />
+            <input type="password" name="next" placeholder="New password (10+ characters)" autocomplete="new-password" minlength="10" required />
+            <button class="btn-primary">Change password</button>
+          </form>
+        </section>
+
+        <section class="card">
+          <h2>Passkeys</h2>
+          <p>Optional: sign in with Face ID, Touch ID, Windows Hello or a security key. Needs HTTPS.</p>
+          <div id="passkey-list"></div>
+          <form id="passkey-form">
+            <input name="name" placeholder="Name, e.g. MacBook" maxlength="60" required />
+            <input type="password" name="password" placeholder="Your password" autocomplete="current-password" required />
+            <button class="btn-primary">Add passkey</button>
+          </form>
+        </section>
+
+        <section class="card">
+          <h2>Signed-in devices</h2>
+          <div id="session-list"></div>
+          <button class="btn-ghost" id="btn-sign-out-others">Sign out all other devices</button>
+        </section>
+
+        <section class="card">
+          <h2>Agent approval</h2>
+          <p id="approval-help">What an agent needs before it changes something on a host.</p>
+          <form id="approval-form">
+            <select name="mode">
+              <option value="confirm">Agent confirms (confirm: true)</option>
+              <option value="dashboard">I approve each action here</option>
+              <option value="off">No check</option>
+            </select>
+            <input type="password" name="password" placeholder="Your password" autocomplete="current-password" required />
+            <button class="btn-primary">Save</button>
+          </form>
+        </section>
+
+        <section class="card">
+          <h2>Users</h2>
+          <p>Every user is a full administrator. Removing one needs your password in the field below.</p>
+          <div id="user-list"></div>
+          <form id="user-form">
+            <input name="username" placeholder="New username" autocomplete="off" />
+            <input type="password" name="newPassword" placeholder="Their password" autocomplete="new-password" />
+            <input type="password" name="password" placeholder="Your password" autocomplete="current-password" />
+            <button class="btn-primary">Add user</button>
+          </form>
+        </section>
       </div>
     </div>
 
@@ -686,13 +780,24 @@
 
 <div id="login-overlay">
   <form id="login-form">
-    <h2>Conduit</h2>
+    <h2 id="login-title">Log in to Conduit</h2>
+    <div class="form-group" id="login-code-group" hidden>
+      <label for="login-code">Setup code (printed in the container log)</label>
+      <input id="login-code" autocomplete="off" />
+    </div>
     <div class="form-group">
-      <label for="login-secret">Dashboard key (DASHBOARD_SECRET)</label>
-      <input id="login-secret" type="password" autocomplete="current-password" required />
+      <label for="login-user">Username</label>
+      <input id="login-user" type="text" autocomplete="username webauthn" autocapitalize="none" required />
+    </div>
+    <div class="form-group">
+      <label for="login-password">Password</label>
+      <input id="login-password" type="password" autocomplete="current-password" required />
     </div>
     <p id="login-error" role="alert"></p>
-    <button type="submit" class="btn-primary">Log in</button>
+    <div style="display:flex; gap:8px;">
+      <button type="submit" class="btn-primary" id="login-submit">Log in</button>
+      <button type="button" class="btn-ghost" id="login-passkey">Use a passkey</button>
+    </div>
   </form>
 </div>
 
@@ -718,6 +823,10 @@
       <line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>
     </svg>
     <span>Hosts</span>
+  </button>
+  <button class="mob-nav-btn" data-view="settings">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+    <span>Settings</span>
   </button>
   <button class="mob-nav-btn" id="mob-new-tab">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
@@ -757,6 +866,7 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon }  from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
+import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
 import '@xterm/xterm/css/xterm.css';
 import '@fontsource/inter/400.css';
 import '@fontsource/inter/500.css';
@@ -803,6 +913,7 @@ function switchView(name) {
   document.getElementById(`view-${name}`).classList.add('active');
   document.querySelector(`.sidebar-btn[data-view="${name}"]`).classList.add('active');
   if (name === 'terminal') activePane()?.fit?.fit();
+  if (name === 'settings') loadSettings();
 }
 
 // ── Terminal ──
@@ -1067,13 +1178,38 @@ async function sessionCheck() {
 }
 
 let loginWaiters = [];
-function showLogin() {
+let setupNeeded = false;
+async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
+  const r = await fetch(`${MCP_API}/api/${path}`, {
+    method, headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+async function showLogin() {
   const overlay = document.getElementById('login-overlay');
+  const waiting = new Promise(resolve => loginWaiters.push(resolve));
   if (!overlay.classList.contains('open')) {
+    ({ setupNeeded } = await api('session-info').catch(() => ({ setupNeeded: false })));
+    document.getElementById('login-title').textContent = setupNeeded ? 'Create your Conduit account' : 'Log in to Conduit';
+    document.getElementById('login-submit').textContent = setupNeeded ? 'Create account' : 'Log in';
+    document.getElementById('login-code-group').hidden = !setupNeeded;
+    document.getElementById('login-code').required = setupNeeded;
+    document.getElementById('login-password').autocomplete = setupNeeded ? 'new-password' : 'current-password';
+    document.getElementById('login-passkey').hidden = setupNeeded || !window.PublicKeyCredential;
     overlay.classList.add('open');
-    document.getElementById('login-secret').focus();
+    document.getElementById(setupNeeded ? 'login-code' : 'login-user').focus();
   }
-  return new Promise(resolve => loginWaiters.push(resolve));
+  return waiting;
+}
+
+function signedIn() {
+  document.getElementById('login-form').reset();
+  document.getElementById('login-overlay').classList.remove('open');
+  loginWaiters.splice(0).forEach(resolve => resolve());
 }
 
 // Resolves once there is a valid session.
@@ -1089,25 +1225,107 @@ async function ensureSession() {
 
 document.getElementById('login-form').addEventListener('submit', async e => {
   e.preventDefault();
-  const input = document.getElementById('login-secret');
+  const error = document.getElementById('login-error');
+  error.textContent = '';
+  const username = document.getElementById('login-user').value.trim();
+  const password = document.getElementById('login-password').value;
+  try {
+    if (setupNeeded) await api('setup', { code: document.getElementById('login-code').value, username, password });
+    else await api('login', { username, password });
+    signedIn();
+  } catch (err) { error.textContent = err.message; }
+});
+
+document.getElementById('login-passkey').addEventListener('click', async () => {
   const error = document.getElementById('login-error');
   error.textContent = '';
   try {
-    const r = await fetch(`${MCP_API}/api/login`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ secret: input.value }),
-    });
-    if (!r.ok) { error.textContent = (await r.json().catch(() => ({}))).error || `HTTP ${r.status}`; return; }
-    input.value = '';
-    document.getElementById('login-overlay').classList.remove('open');
-    loginWaiters.splice(0).forEach(resolve => resolve());
+    const { id, options } = await api('passkey/login/options', {});
+    const response = await startAuthentication({ optionsJSON: options });
+    await api('passkey/login/verify', { id, response });
+    signedIn();
   } catch (err) { error.textContent = err.message; }
 });
 
 document.getElementById('btn-logout').addEventListener('click', async () => {
-  await fetch(`${MCP_API}/api/logout`, { method: 'POST' });
+  await api('logout', {});
   location.reload();
 });
+
+// ── Settings ──
+function say(message, isError = false) {
+  const el = document.getElementById('settings-message');
+  el.textContent = message;
+  el.classList.toggle('error', isError);
+  if (message) el.scrollIntoView({ block: 'nearest' });
+}
+const when = (ms) => ms ? new Date(ms).toLocaleString() : 'never';
+
+function row(title, detail, buttonLabel, onClick) {
+  const el = document.createElement('div');
+  el.className = 'row';
+  const text = document.createElement('span');
+  const small = document.createElement('small');
+  text.textContent = title;
+  small.textContent = detail;
+  text.appendChild(small);
+  el.appendChild(text);
+  if (buttonLabel) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn-danger';
+    b.textContent = buttonLabel;
+    b.addEventListener('click', onClick);
+    el.appendChild(b);
+  }
+  return el;
+}
+
+// Runs an account action, reports the result and reloads the page's data.
+async function act(work, done) {
+  say('');
+  try { await work(); await loadSettings(); say(done); }
+  catch (err) { say(err.message, true); }
+}
+
+async function loadSettings() {
+  let data;
+  try { data = await api('account'); }
+  catch (err) { say(err.message, true); return; }
+  document.getElementById('settings-user').textContent = `Signed in as ${data.username}`;
+  document.getElementById('passkey-list').replaceChildren(...data.passkeys.map(p =>
+    row(p.name, `${p.site} · last used ${when(p.lastUsedAt)}`, 'Remove', () => {
+      if (confirm(`Remove passkey "${p.name}"?`)) act(() => api(`account/passkey/${encodeURIComponent(p.id)}`, undefined, 'DELETE'), 'Passkey removed');
+    })));
+  document.getElementById('session-list').replaceChildren(...data.sessions.map(x =>
+    row(x.current ? 'This device' : 'Another device', `${when(x.createdAt)} · ${x.device}`)));
+  const form = document.getElementById('approval-form');
+  form.mode.value = data.approval.mode;
+  for (const el of form.elements) el.disabled = data.approval.locked;
+  if (data.approval.locked) document.getElementById('approval-help').textContent = 'Fixed by an environment variable on the server.';
+  document.getElementById('user-list').replaceChildren(...data.users.map(u =>
+    row(u.username, u.self ? 'you' : `added ${when(u.createdAt)}`, u.self ? null : 'Remove', () => {
+      const password = document.getElementById('user-form').password.value;
+      if (!password) return say('Type your password in the Users section first', true);
+      if (confirm(`Remove user "${u.username}"?`)) act(() => api(`account/users/${u.id}`, { password }, 'DELETE'), 'User removed');
+    })));
+}
+
+function onSubmit(id, handler) {
+  const form = document.getElementById(id);
+  form.addEventListener('submit', e => { e.preventDefault(); handler(form, Object.fromEntries(new FormData(form))); });
+}
+onSubmit('password-form', (form, v) => act(async () => { await api('account/password', v); form.reset(); }, 'Password changed'));
+onSubmit('passkey-form', (form, v) => act(async () => {
+  const { id, options } = await api('account/passkey/options', { password: v.password });
+  const response = await startRegistration({ optionsJSON: options });
+  await api('account/passkey/verify', { id, response, name: v.name });
+  form.reset();
+}, 'Passkey added'));
+onSubmit('approval-form', (form, v) => act(async () => { await api('account/approval', v); form.password.value = ''; }, 'Approval mode saved'));
+onSubmit('user-form', (form, v) => act(async () => { await api('account/users', v); form.reset(); }, 'User added'));
+document.getElementById('btn-sign-out-others').addEventListener('click', () =>
+  act(() => api('account/sign-out-others', {}), 'Other devices signed out'));
 
 // ── Approvals (CONDUIT_APPROVAL=dashboard) ──
 const dismissed = new Set();
@@ -1116,7 +1334,7 @@ async function pollApprovals() {
     const r = await fetch(`${MCP_API}/api/approvals`);
     if (!r.ok) return;
     const { enabled, requests } = await r.json();
-    if (!enabled) return clearInterval(approvalTimer);
+    if (!enabled) return renderApprovals([]);
     renderApprovals(requests.filter(q => !dismissed.has(q.id)));
   } catch { /* try again on the next tick */ }
 }
@@ -1159,7 +1377,6 @@ function renderApprovals(requests) {
     overlay.classList.remove('open');
   };
 }
-let approvalTimer;
 
 async function loadHosts() {
   try {
@@ -1520,7 +1737,7 @@ async function startApp() {
     await loadHosts();
     if (!tabs.length) await openTab();
     pollApprovals();
-    approvalTimer = setInterval(pollApprovals, 4000);
+    setInterval(pollApprovals, 4000);
   } catch (e) {
     showConnectionError(`Startup failed: ${e.message}`);
     throw e;
