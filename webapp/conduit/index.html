@@ -715,7 +715,6 @@
 import { Terminal } from 'https://cdn.jsdelivr.net/npm/@xterm/xterm@5/+esm';
 import { FitAddon }  from 'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10/+esm';
 import { WebLinksAddon } from 'https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11/+esm';
-import { WebglAddon }    from 'https://cdn.jsdelivr.net/npm/@xterm/addon-webgl@0.18/+esm';
 
 // ── Config ──
 const MAX_SLOTS = Number(window.MAX_SLOTS) || 10;
@@ -776,7 +775,11 @@ function makeTerm(container) {
   const links = new WebLinksAddon();
   term.loadAddon(fit);
   term.loadAddon(links);
-  try { term.loadAddon(new WebglAddon()); } catch {}
+  // No WebGL renderer addon: it initializes against the pane's size at
+  // term.open() time, which is 0x0 here (the pane starts display:none until
+  // switchTab() activates it). That leaves the terminal rendering nothing —
+  // not even a cursor — even after the pane becomes visible and is resized.
+  // The default (canvas/dom) renderer re-renders correctly on resize.
   term.open(container);
   fit.fit();
   return { term, fit };
