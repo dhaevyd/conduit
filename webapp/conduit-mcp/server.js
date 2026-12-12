@@ -17,7 +17,7 @@ import { serviceStatus, serviceAction } from './services.js';
 import { k8sGet, k8sDescribe, k8sLogs, k8sRolloutRestart } from './k8s.js';
 import { startBackgroundJob, jobStatus, jobOutput, stopJob, listJobs } from './jobs.js';
 import { shellOpen, shellRun, shellClose, listShells } from './shell.js';
-import { audited, readAuditLog } from './audit.js';
+import { audited, readAuditLog, auditLog } from './audit.js';
 import { mutating, readOnly, AUTO_APPROVE } from './approval.js';
 import { pingHost } from './ping.js';
 
@@ -714,6 +714,20 @@ const httpServer = http.createServer(async (req, res) => {
         if (patch.password === undefined) { const { password, ...rest } = patch; return rest; }
         return patch;
       };
+
+      // GET /api/hosts/<id>/password — reveals a saved password so the
+      // dashboard can type it into the SSH prompt on "Open terminal".
+      // Hardening: dashboard secret required (checked above); never cached;
+      // only for password hosts (not key-based ones); every reveal is written
+      // to the audit log with the host id, never the password itself.
+      if (req.method === 'GET' && id && parts[3] === 'password') {
+        const host = loadHosts().find(h => h.id === id);
+        if (!host) return json({ error: 'Host not found' }, 404);
+        if (host.keyPath || !host.password) return json({ password: null });
+        auditLog({ tool: 'dashboard_reveal_password', host: host.id, label: host.label, ok: true });
+        res.setHeader('Cache-Control', 'no-store');
+        return json({ password: host.password });
+      }
 
       // GET /api/hosts/<id>/ping — plain TCP connect check, no credentials
       // used. Lets the dashboard show a reachable/unreachable dot without

@@ -397,8 +397,7 @@
       justify-content: center;
     }
     #modal-overlay.open { display: flex; }
-    #secret-overlay, #pw-overlay { display: none; }
-    #pw-overlay.open { display: flex; }
+    #secret-overlay { display: none; }
     #secret-overlay.open { display: flex; }
 
     #modal {
@@ -666,24 +665,6 @@
   </div>
 </div>
 
-<!-- Per-session SSH password prompt (never stored; typed into the SSH prompt) -->
-<div id="pw-overlay" style="position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:200; align-items:center; justify-content:center;">
-  <div style="background:var(--surface); border:1px solid var(--border); border-radius:12px; width:380px; max-width:calc(100vw - 32px); padding:24px;">
-    <h2 id="pw-title" style="font-size:15px; font-weight:600; margin-bottom:8px; color:var(--fg);">SSH password</h2>
-    <p style="font-size:12px; color:var(--muted); margin-bottom:16px;">Used once for this terminal session. Not saved.</p>
-    <form id="pw-form" autocomplete="off">
-      <div class="form-group">
-        <label>Password</label>
-        <input id="pw-input" type="password" autocomplete="new-password" />
-      </div>
-      <div class="modal-actions">
-        <button type="button" class="btn-ghost" id="pw-cancel">Cancel</button>
-        <button type="submit" class="btn-primary">Connect</button>
-      </div>
-    </form>
-  </div>
-</div>
-
 <!-- Dashboard secret gate (separate from the MCP secret) -->
 <div id="secret-overlay" style="position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:200; align-items:center; justify-content:center;">
   <div style="background:var(--surface); border:1px solid var(--border); border-radius:12px; width:380px; max-width:calc(100vw - 32px); padding:24px;">
@@ -914,39 +895,23 @@ function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
   };
 }
 
-// Resolves to the typed password ('' if left blank) or null if cancelled.
-function askHostPassword(host) {
-  return new Promise(resolve => {
-    const overlay = document.getElementById('pw-overlay');
-    const input   = document.getElementById('pw-input');
-    document.getElementById('pw-title').textContent = `SSH password — ${host.user}@${host.host}`;
-    input.value = '';
-    overlay.classList.add('open');
-    input.focus();
-    const finish = (val) => {
-      overlay.classList.remove('open');
-      input.value = '';
-      form.removeEventListener('submit', onSubmit);
-      cancelBtn.removeEventListener('click', onCancel);
-      resolve(val);
-    };
-    const onSubmit = (e) => { e.preventDefault(); finish(input.value); };
-    const onCancel = () => finish(null);
-    const form = document.getElementById('pw-form');
-    const cancelBtn = document.getElementById('pw-cancel');
-    form.addEventListener('submit', onSubmit);
-    cancelBtn.addEventListener('click', onCancel);
-  });
+// Opening a saved host that has a password: fetch it (dashboard-auth only) so
+// it can be typed at the SSH prompt. Hosts without a saved password, and plain
+// shell tabs, are left alone so the user types the password at the prompt.
+async function fetchSavedPassword(host) {
+  if (!host || host.keyPath || !host.hasPassword) return null;
+  try {
+    const r = await fetch(`${MCP_API}/api/hosts/${encodeURIComponent(host.id)}/password`, { headers: authHeaders() });
+    if (!r.ok) return null;
+    const { password } = await r.json();
+    return password || null;
+  } catch {
+    return null;
+  }
 }
 
 async function openTab(host) {
-  // Hosts without a key need a password typed in; ask once per session.
-  let autoPassword = null;
-  if (host && !host.keyPath) {
-    autoPassword = await askHostPassword(host);
-    if (autoPassword === null) return;   // cancelled
-    if (autoPassword === '') autoPassword = null;  // blank: user types it at the prompt
-  }
+  const autoPassword = await fetchSavedPassword(host);
   const usedSlots = tabs.map(t => t.slot);
   let slot = null;
   for (let i = 1; i <= MAX_SLOTS; i++) {
