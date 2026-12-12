@@ -1,0 +1,15 @@
+export const THEME = {
+  background:  '#1a1b26',
+  foreground:  '#c0caf5',
+  cursor:      '#c0caf5',
+  cursorAccent:'#1a1b26',
+  selectionBackground: 'rgba(122,162,247,0.25)',
+  black:   '#15161e', brightBlack:   '#414868',
+  red:     '#f7768e', brightRed:     '#f7768e',
+  green:   '#9ece6a', brightGreen:   '#9ece6a',
+  yellow:  '#e0af68', brightYellow:  '#ff9e64',
+  blue:    '#7aa2f7', brightBlue:    '#7aa2f7',
+  magenta: '#bb9af7', brightMagenta: '#bb9af7',
+  cyan:    '#2ac3de', brightCyan:    '#2ac3de',
+  white:   '#a9b1d6', brightWhite:   '#c0caf5',
+};

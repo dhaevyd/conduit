@@ -22,6 +22,8 @@ export async function shellOpen(h) {
       stream.on('close', () => { session.closed = true; });
       conn.on('error', () => { session.closed = true; });
       sessions.set(id, session);
+      // A pager would swallow the next command as keystrokes.
+      stream.write('export PAGER=cat GIT_PAGER=cat SYSTEMD_PAGER=cat\n');
       resolve(id);
     });
   });
@@ -47,11 +49,28 @@ async function run(session, command, timeoutMs) {
   const deadline = Date.now() + Math.max(1000, timeoutMs);
   while (Date.now() < deadline) {
     const m = session.output.match(done);
+    if (m) session.busy = false;
     if (m) return { output: clean(session.output.slice(0, m.index)), exitCode: Number(m[1]) };
     if (session.closed) throw new Error(`Shell session ${session.id} closed while waiting for output`);
     await new Promise((r) => setTimeout(r, 50));
   }
+  // Something is still running and will receive whatever is typed next.
+  session.busy = true;
   return { output: clean(session.output), exitCode: null, timedOut: true };
+}
+
+// False while a program may be reading the session's input (a REPL, a prompt).
+export const shellAtPrompt = (id) => sessions.has(id) && !sessions.get(id).busy;
+
+// Types into the session as-is, for answering prompts or sending Ctrl-C.
+export function shellSend(id, data) {
+  const session = getSession(id);
+  session.busy = true;
+  session.stream.write(data);
+}
+
+export function shellRead(id, lines = 200) {
+  return getSession(id).output.split('\n').slice(-lines).join('\n');
 }
 
 // Calls on one session run one at a time, so their output cannot interleave.

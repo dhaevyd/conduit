@@ -12,15 +12,17 @@ import {
   makeDirectory, movePath, copyPath, pathExists, removePath,
 } from './files.js';
 import { grepFiles, findFiles } from './search.js';
-import { gitStatus, gitDiff, gitAdd, gitCommit, gitBranch, gitPull, gitPush } from './git.js';
-import { serviceStatus, serviceAction } from './services.js';
+import { gitStatus, gitDiff, gitLog, gitAdd, gitCommit, gitBranch, gitPull, gitPush } from './git.js';
+import { serviceStatus, serviceAction, serviceList } from './services.js';
 import { k8sGet, k8sDescribe, k8sLogs, k8sRolloutRestart } from './k8s.js';
 import { startBackgroundJob, jobStatus, jobOutput, stopJob, listJobs } from './jobs.js';
-import { shellOpen, shellRun, shellClose, listShells } from './shell.js';
+import { shellOpen, shellRun, shellClose, listShells, shellAtPrompt, shellSend, shellRead } from './shell.js';
 import { audited, readAuditLog, auditLog, noteExit } from './audit.js';
 import { mutating, readOnly, gate, listApprovals, decideApproval, approvalMode } from './approval.js';
 import { shQuote, operand, signalName, clampInt } from './util.js';
 import { pingHost } from './ping.js';
+import { isReadOnly, isReadOnlyScript } from './classify.js';
+import { listTerminals, readTerminal, sendTerminal, setActiveTab, terminalAccess, KEYS } from './terminal.js';
 import { handleAuth, currentUser, announceSetup } from './auth-routes.js';
 
 const PORT   = Number(process.env.PORT || 8932);
@@ -115,13 +117,13 @@ const execText = (r) => noteExit(text(fmtExec(r)), r.exitCode);
 function summarize(args) {
   const keys = ['host_id', 'path', 'remote_path', 'cwd', 'container', 'service',
                 'pid', 'tunnel_id', 'id', 'job_id', 'session_id', 'resource',
-                'name', 'action', 'branch', 'remote', 'pid', 'signal', 'from', 'to', 'container', 'resource'];
+                'name', 'action', 'branch', 'remote', 'signal', 'from', 'to', 'tab', 'key'];
   const out = {};
   for (const k of keys) if (args && args[k] !== undefined) out[k] = args[k];
   // What was executed is the point of an audit trail. Turn off with
   // CONDUIT_AUDIT_COMMANDS=false if commands may carry secrets.
   if (process.env.CONDUIT_AUDIT_COMMANDS !== 'false') {
-    for (const k of ['command', 'script']) {
+    for (const k of ['command', 'script', 'text']) {
       if (args?.[k] !== undefined) out[k] = String(args[k]).slice(0, 2000);
     }
   }
@@ -131,19 +133,32 @@ function summarize(args) {
 // Registers a tool with audit logging always on, and — for mutating tools —
 // the confirm-before-acting gate from approval.js. `def` is the output of
 // approval.js's `readOnly(schema, handler)` or `mutating(schema, describe, handler)`.
-function regTool(server, name, description, def) {
-  server.tool(name, description, def.schema, def.annotations, audited(name, summarize, def.handler));
+function regTool(server, ctx, name, description, def) {
+  server.tool(name, description, def.schema, def.annotations,
+    audited(name, summarize, (args, tool) => def.handler(args, tool, ctx)));
+}
+
+// Approval messages name the host; its id means nothing to the person deciding.
+function nameHosts(message) {
+  try { return loadHosts().reduce((m, h) => m.replaceAll(h.id, h.label || h.host), message); }
+  catch { return message; }
 }
 
 // ── MCP server ────────────────────────────────────────────────────────────────
 // Stateless HTTP/SSE: a fresh McpServer + transport per request, so any number
 // of agents can connect without session bookkeeping. The secret lives in the
 // endpoint path, not in the transport.
-function makeServer() {
-  const server = new McpServer({ name: 'conduit', version: '1.2.0' });
+const INSTRUCTIONS = `Conduit gives you a shell and file access on the operator's SSH hosts (list_servers for ids).
+Commands that only read run immediately. Anything that changes state waits for the operator to approve it in the
+Conduit web UI; if a call returns APPROVAL REQUIRED, tell the operator and then repeat the identical call.
+For auto-run, keep to plain read commands: no redirects to files, no $() or variables, no sudo, no xargs or awk.
+The terminal tools read and type into the tabs the operator has open in the web UI.`;
+
+function makeServer(ctx) {
+  const server = new McpServer({ name: 'conduit', version: '1.3.0' }, { instructions: INSTRUCTIONS });
 
   // ── inventory / info (read-only) ──────────────────────────────────────────
-  regTool(server, 'list_servers', 'List all SSH hosts in the Conduit inventory', readOnly(
+  regTool(server, ctx, 'list_servers', 'List all SSH hosts in the Conduit inventory', readOnly(
     {}, async () => {
       const hosts = loadHosts();
       if (!hosts.length) return text('No hosts configured. Add hosts via the Conduit web UI.');
@@ -152,7 +167,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'get_server_info', 'Get OS, uptime, CPU count, memory, and disk usage for a host', readOnly(
+  regTool(server, ctx, 'get_server_info', 'Get OS, uptime, CPU count, memory, and disk usage for a host', readOnly(
     { host_id: z.string() },
     async ({ host_id }) => {
       try {
@@ -162,7 +177,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'list_processes', 'List top processes by CPU on a remote host', readOnly(
+  regTool(server, ctx, 'list_processes', 'List top processes by CPU on a remote host', readOnly(
     { host_id: z.string() },
     async ({ host_id }) => {
       try {
@@ -172,7 +187,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'get_logs', 'Get logs from a systemd service or a log file path', readOnly(
+  regTool(server, ctx, 'get_logs', 'Get logs from a systemd service or a log file path', readOnly(
     { host_id: z.string(), service: z.string().optional(), path: z.string().optional(), lines: z.number().optional() },
     async ({ host_id, service, path, lines }) => {
       try {
@@ -186,7 +201,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'check_port', 'Check if a port is open/listening on a remote host', readOnly(
+  regTool(server, ctx, 'check_port', 'Check if a port is open/listening on a remote host', readOnly(
     { host_id: z.string(), port: z.number().int().min(1).max(65535) },
     async ({ host_id, port }) => {
       try {
@@ -196,7 +211,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'open_terminal', 'Get the URL to open a terminal session in the Conduit web UI', readOnly(
+  regTool(server, ctx, 'open_terminal', 'Get the URL to open a terminal session in the Conduit web UI', readOnly(
     { host_id: z.string() },
     async ({ host_id }) => {
       const host = getHost(host_id);
@@ -206,25 +221,27 @@ function makeServer() {
   ));
 
   // ── raw command execution (mutating — can do anything) ───────────────────
-  regTool(server, 'run_command', 'Run a shell command on a remote host via SSH', mutating(
+  regTool(server, ctx, 'run_command', 'Run a shell command on a remote host via SSH. Read-only commands run at once; others need approval', mutating(
     { host_id: z.string(), command: z.string(), timeout_ms: z.number().optional() },
     ({ host_id, command }) => `run \`${command}\` on host ${host_id}`,
     async ({ host_id, command, timeout_ms }) => {
       try { return execText(await sshExec(getHost(host_id), command, timeout_ms)); }
       catch (e) { return err(e.message); }
-    }
+    },
+    ({ command }) => isReadOnly(command)
   ));
 
-  regTool(server, 'run_script', 'Run a multi-line shell script on a remote host', mutating(
+  regTool(server, ctx, 'run_script', 'Run a multi-line shell script on a remote host', mutating(
     { host_id: z.string(), script: z.string(), timeout_ms: z.number().optional() },
     ({ host_id }) => `run a multi-line script on host ${host_id}`,
     async ({ host_id, script, timeout_ms }) => {
       try { return execText(await sshScript(getHost(host_id), script, timeout_ms)); }
       catch (e) { return err(e.message); }
-    }
+    },
+    ({ script }) => isReadOnlyScript(script)
   ));
 
-  regTool(server, 'kill_process', 'Send a signal to a process on a remote host', mutating(
+  regTool(server, ctx, 'kill_process', 'Send a signal to a process on a remote host', mutating(
     { host_id: z.string(), pid: z.number().int().positive(), signal: z.string().optional() },
     ({ host_id, pid, signal = 'TERM' }) => `send SIG${signal} to pid ${pid} on host ${host_id}`,
     async ({ host_id, pid, signal = 'TERM' }) => {
@@ -236,7 +253,7 @@ function makeServer() {
   ));
 
   // ── files (read-only) ─────────────────────────────────────────────────────
-  regTool(server, 'read_file', 'Read the contents of a remote file', readOnly(
+  regTool(server, ctx, 'read_file', 'Read the contents of a remote file', readOnly(
     { host_id: z.string(), path: z.string() },
     async ({ host_id, path }) => {
       try {
@@ -248,7 +265,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'read_file_range', 'Read a line range from a remote file, so large files can be read in pieces', readOnly(
+  regTool(server, ctx, 'read_file_range', 'Read a line range from a remote file, so large files can be read in pieces', readOnly(
     { host_id: z.string(), path: z.string(), start_line: z.number().optional(), end_line: z.number().optional() },
     async ({ host_id, path, start_line, end_line }) => {
       try {
@@ -258,7 +275,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'list_directory', 'List files and directories at a remote path', readOnly(
+  regTool(server, ctx, 'list_directory', 'List files and directories at a remote path', readOnly(
     { host_id: z.string(), path: z.string() },
     async ({ host_id, path }) => {
       try {
@@ -269,7 +286,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'download_file', 'Download a remote file as base64', readOnly(
+  regTool(server, ctx, 'download_file', 'Download a remote file as base64', readOnly(
     { host_id: z.string(), remote_path: z.string() },
     async ({ host_id, remote_path }) => {
       try {
@@ -279,7 +296,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'path_exists', 'Check whether a file or directory exists on a remote host', readOnly(
+  regTool(server, ctx, 'path_exists', 'Check whether a file or directory exists on a remote host', readOnly(
     { host_id: z.string(), path: z.string() },
     async ({ host_id, path }) => {
       try { return text(await pathExists(getHost(host_id), path) ? 'exists' : 'does not exist'); }
@@ -287,7 +304,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'grep_files', 'Search file contents for a pattern on a remote host (grep)', readOnly(
+  regTool(server, ctx, 'grep_files', 'Search file contents for a pattern on a remote host (grep)', readOnly(
     { host_id: z.string(), pattern: z.string(), path: z.string(), recursive: z.boolean().optional(),
       ignore_case: z.boolean().optional(), max_results: z.number().optional() },
     async ({ host_id, pattern, path, recursive, ignore_case, max_results }) => {
@@ -298,7 +315,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'find_files', 'Search for files by name pattern on a remote host (find -iname)', readOnly(
+  regTool(server, ctx, 'find_files', 'Search for files by name pattern on a remote host (find -iname)', readOnly(
     { host_id: z.string(), path: z.string(), name_pattern: z.string(), max_results: z.number().optional() },
     async ({ host_id, path, name_pattern, max_results }) => {
       try {
@@ -309,7 +326,7 @@ function makeServer() {
   ));
 
   // ── files (mutating) ──────────────────────────────────────────────────────
-  regTool(server, 'write_file', 'Write content to a remote file (overwrites)', mutating(
+  regTool(server, ctx, 'write_file', 'Write content to a remote file (overwrites)', mutating(
     { host_id: z.string(), path: z.string(), content: z.string() },
     ({ host_id, path }) => `overwrite ${path} on host ${host_id}`,
     async ({ host_id, path, content }) => {
@@ -318,7 +335,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'edit_file', 'Find-and-replace a piece of text in a remote file (fails if the text is missing, or ambiguous unless replace_all)', mutating(
+  regTool(server, ctx, 'edit_file', 'Find-and-replace a piece of text in a remote file (fails if the text is missing, or ambiguous unless replace_all)', mutating(
     { host_id: z.string(), path: z.string(), find: z.string(), replace: z.string(), replace_all: z.boolean().optional() },
     ({ host_id, path }) => `edit ${path} on host ${host_id}`,
     async ({ host_id, path, find, replace, replace_all }) => {
@@ -329,7 +346,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'append_file', 'Append content to the end of a remote file', mutating(
+  regTool(server, ctx, 'append_file', 'Append content to the end of a remote file', mutating(
     { host_id: z.string(), path: z.string(), content: z.string() },
     ({ host_id, path }) => `append to ${path} on host ${host_id}`,
     async ({ host_id, path, content }) => {
@@ -338,7 +355,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'patch_file', 'Apply a unified diff to files under a remote directory (via `patch`)', mutating(
+  regTool(server, ctx, 'patch_file', 'Apply a unified diff to files under a remote directory (via `patch`)', mutating(
     { host_id: z.string(), cwd: z.string(), patch: z.string(), strip: z.number().optional() },
     ({ host_id, cwd }) => `apply a patch under ${cwd} on host ${host_id}`,
     async ({ host_id, cwd, patch, strip }) => {
@@ -347,7 +364,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'delete_file', 'Delete a file on a remote host', mutating(
+  regTool(server, ctx, 'delete_file', 'Delete a file on a remote host', mutating(
     { host_id: z.string(), path: z.string() },
     ({ host_id, path }) => `delete ${path} on host ${host_id}`,
     async ({ host_id, path }) => {
@@ -356,7 +373,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'upload_file', 'Upload base64-encoded content to a remote path', mutating(
+  regTool(server, ctx, 'upload_file', 'Upload base64-encoded content to a remote path', mutating(
     { host_id: z.string(), remote_path: z.string(), content_base64: z.string() },
     ({ host_id, remote_path }) => `upload a file to ${remote_path} on host ${host_id}`,
     async ({ host_id, remote_path, content_base64 }) => {
@@ -367,7 +384,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'make_directory', 'Create a directory on a remote host (mkdir -p by default)', mutating(
+  regTool(server, ctx, 'make_directory', 'Create a directory on a remote host (mkdir -p by default)', mutating(
     { host_id: z.string(), path: z.string(), recursive: z.boolean().optional() },
     ({ host_id, path }) => `create directory ${path} on host ${host_id}`,
     async ({ host_id, path, recursive }) => {
@@ -376,7 +393,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'move_path', 'Move or rename a file/directory on a remote host', mutating(
+  regTool(server, ctx, 'move_path', 'Move or rename a file/directory on a remote host', mutating(
     { host_id: z.string(), from: z.string(), to: z.string() },
     ({ host_id, from, to }) => `move ${from} → ${to} on host ${host_id}`,
     async ({ host_id, from, to }) => {
@@ -385,7 +402,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'copy_path', 'Copy a file/directory on a remote host', mutating(
+  regTool(server, ctx, 'copy_path', 'Copy a file/directory on a remote host', mutating(
     { host_id: z.string(), from: z.string(), to: z.string(), recursive: z.boolean().optional() },
     ({ host_id, from, to }) => `copy ${from} → ${to} on host ${host_id}`,
     async ({ host_id, from, to, recursive }) => {
@@ -394,7 +411,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'remove_path', 'Delete a file or directory on a remote host (rm -rf when recursive)', mutating(
+  regTool(server, ctx, 'remove_path', 'Delete a file or directory on a remote host (rm -rf when recursive)', mutating(
     { host_id: z.string(), path: z.string(), recursive: z.boolean().optional() },
     ({ host_id, path, recursive }) => `${recursive ? 'recursively delete' : 'delete'} ${path} on host ${host_id}`,
     async ({ host_id, path, recursive }) => {
@@ -404,7 +421,7 @@ function makeServer() {
   ));
 
   // ── git (read-only) ────────────────────────────────────────────────────────
-  regTool(server, 'git_status', 'Show git status (porcelain) for a remote working tree', readOnly(
+  regTool(server, ctx, 'git_status', 'Show git status (porcelain) for a remote working tree', readOnly(
     { host_id: z.string(), cwd: z.string() },
     async ({ host_id, cwd }) => {
       try { return execText(await gitStatus(getHost(host_id), cwd)); }
@@ -412,7 +429,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'git_diff', 'Show git diff for a remote working tree (optionally staged, optionally scoped to one path)', readOnly(
+  regTool(server, ctx, 'git_diff', 'Show git diff for a remote working tree (optionally staged, optionally scoped to one path)', readOnly(
     { host_id: z.string(), cwd: z.string(), staged: z.boolean().optional(), path: z.string().optional() },
     async ({ host_id, cwd, staged, path }) => {
       try { return execText(await gitDiff(getHost(host_id), cwd, { staged, path })); }
@@ -428,7 +445,7 @@ function makeServer() {
     { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     audited('git_branch', summarize, async (args) => {
       const { host_id, cwd, action, name } = args;
-      const held = action !== 'list' && gate('git_branch', args, `${action} branch ${name ?? ''} in ${cwd} on host ${host_id}`);
+      const held = action !== 'list' && await gate('git_branch', args, `${action} branch ${name ?? ''} in ${cwd} on host ${host_id}`, ctx);
       if (held) return held;
       try { return execText(await gitBranch(getHost(host_id), cwd, action, name)); }
       catch (e) { return err(e.message); }
@@ -436,7 +453,7 @@ function makeServer() {
   );
 
   // ── git (mutating) ─────────────────────────────────────────────────────────
-  regTool(server, 'git_add', 'Stage files (or all changes) in a remote git working tree', mutating(
+  regTool(server, ctx, 'git_add', 'Stage files (or all changes) in a remote git working tree', mutating(
     { host_id: z.string(), cwd: z.string(), paths: z.array(z.string()).optional() },
     ({ host_id, cwd, paths }) => `stage ${paths?.length ? paths.join(', ') : 'all changes'} in ${cwd} on host ${host_id}`,
     async ({ host_id, cwd, paths }) => {
@@ -445,7 +462,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'git_commit', 'Commit staged changes in a remote git working tree', mutating(
+  regTool(server, ctx, 'git_commit', 'Commit staged changes in a remote git working tree', mutating(
     { host_id: z.string(), cwd: z.string(), message: z.string(), allow_empty: z.boolean().optional() },
     ({ host_id, cwd }) => `commit staged changes in ${cwd} on host ${host_id}`,
     async ({ host_id, cwd, message, allow_empty }) => {
@@ -454,7 +471,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'git_pull', 'Pull from a remote in a remote git working tree', mutating(
+  regTool(server, ctx, 'git_pull', 'Pull from a remote in a remote git working tree', mutating(
     { host_id: z.string(), cwd: z.string(), remote: z.string().optional(), branch: z.string().optional() },
     ({ host_id, cwd, remote = 'origin', branch }) => `pull ${remote}${branch ? '/' + branch : ''} into ${cwd} on host ${host_id}`,
     async ({ host_id, cwd, remote, branch }) => {
@@ -463,7 +480,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'git_push', 'Push to a remote from a remote git working tree', mutating(
+  regTool(server, ctx, 'git_push', 'Push to a remote from a remote git working tree', mutating(
     { host_id: z.string(), cwd: z.string(), remote: z.string().optional(), branch: z.string().optional(), set_upstream: z.boolean().optional() },
     ({ host_id, cwd, remote = 'origin', branch }) => `push ${cwd} to ${remote}${branch ? '/' + branch : ''} on host ${host_id}`,
     async ({ host_id, cwd, remote, branch, set_upstream }) => {
@@ -473,7 +490,7 @@ function makeServer() {
   ));
 
   // ── services (systemd) ──────────────────────────────────────────────────────
-  regTool(server, 'service_status', 'Show systemd status for a service on a remote host', readOnly(
+  regTool(server, ctx, 'service_status', 'Show systemd status for a service on a remote host', readOnly(
     { host_id: z.string(), service: z.string() },
     async ({ host_id, service }) => {
       try { return execText(await serviceStatus(getHost(host_id), service)); }
@@ -481,7 +498,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'service_action', 'Start, stop, restart, reload, enable, or disable a systemd service', mutating(
+  regTool(server, ctx, 'service_action', 'Start, stop, restart, reload, enable, or disable a systemd service', mutating(
     { host_id: z.string(), service: z.string(), action: z.enum(['start', 'stop', 'restart', 'reload', 'enable', 'disable']) },
     ({ host_id, service, action }) => `${action} service ${service} on host ${host_id}`,
     async ({ host_id, service, action }) => {
@@ -491,7 +508,7 @@ function makeServer() {
   ));
 
   // ── docker ───────────────────────────────────────────────────────────────
-  regTool(server, 'docker_ps', 'List running Docker containers on a remote host', readOnly(
+  regTool(server, ctx, 'docker_ps', 'List running Docker containers on a remote host', readOnly(
     { host_id: z.string() },
     async ({ host_id }) => {
       try { return execText(await dockerPs(getHost(host_id))); }
@@ -499,7 +516,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'docker_logs', 'Get recent logs from a Docker container', readOnly(
+  regTool(server, ctx, 'docker_logs', 'Get recent logs from a Docker container', readOnly(
     { host_id: z.string(), container: z.string(), lines: z.number().optional() },
     async ({ host_id, container, lines }) => {
       try { return execText(await dockerLogs(getHost(host_id), container, lines)); }
@@ -507,16 +524,17 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'docker_exec', 'Run a command inside a Docker container on a remote host', mutating(
+  regTool(server, ctx, 'docker_exec', 'Run a command inside a Docker container on a remote host', mutating(
     { host_id: z.string(), container: z.string(), command: z.string() },
     ({ host_id, container, command }) => `run \`${command}\` inside container ${container} on host ${host_id}`,
     async ({ host_id, container, command }) => {
       try { return execText(await dockerExec(getHost(host_id), container, command)); }
       catch (e) { return err(e.message); }
-    }
+    },
+    ({ command }) => isReadOnly(command)
   ));
 
-  regTool(server, 'docker_restart', 'Restart a Docker container on a remote host', mutating(
+  regTool(server, ctx, 'docker_restart', 'Restart a Docker container on a remote host', mutating(
     { host_id: z.string(), container: z.string() },
     ({ host_id, container }) => `restart container ${container} on host ${host_id}`,
     async ({ host_id, container }) => {
@@ -525,17 +543,18 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'docker_compose', 'Run a docker compose action (up -d / down / pull / ps / logs) on a remote host', mutating(
+  regTool(server, ctx, 'docker_compose', 'Run a docker compose action (up -d / down / pull / ps / logs) on a remote host', mutating(
     { host_id: z.string(), path: z.string(), action: z.string() },
     ({ host_id, path, action }) => `run \`docker compose ${action}\` in ${path} on host ${host_id}`,
     async ({ host_id, path, action }) => {
       try { return execText(await dockerCompose(getHost(host_id), path, action)); }
       catch (e) { return err(e.message); }
-    }
+    },
+    ({ action }) => /^(ps|logs)( --?[a-z-]+(=\w+)?| \d+)*$/.test(action.trim())
   ));
 
   // ── kubernetes ──────────────────────────────────────────────────────────────
-  regTool(server, 'k8s_get', 'kubectl get <resource> on a remote host (cluster access via the SSH host)', readOnly(
+  regTool(server, ctx, 'k8s_get', 'kubectl get <resource> on a remote host (cluster access via the SSH host)', readOnly(
     { host_id: z.string(), resource: z.string(), namespace: z.string().optional(), name: z.string().optional() },
     async ({ host_id, resource, namespace, name }) => {
       try { return execText(await k8sGet(getHost(host_id), resource, { namespace, name })); }
@@ -543,7 +562,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'k8s_describe', 'kubectl describe <resource> <name> on a remote host', readOnly(
+  regTool(server, ctx, 'k8s_describe', 'kubectl describe <resource> <name> on a remote host', readOnly(
     { host_id: z.string(), resource: z.string(), name: z.string(), namespace: z.string().optional() },
     async ({ host_id, resource, name, namespace }) => {
       try { return execText(await k8sDescribe(getHost(host_id), resource, name, { namespace })); }
@@ -551,7 +570,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'k8s_logs', 'kubectl logs for a pod on a remote host', readOnly(
+  regTool(server, ctx, 'k8s_logs', 'kubectl logs for a pod on a remote host', readOnly(
     { host_id: z.string(), pod: z.string(), namespace: z.string().optional(), container: z.string().optional(),
       lines: z.number().optional(), previous: z.boolean().optional() },
     async ({ host_id, pod, namespace, container, lines, previous }) => {
@@ -560,7 +579,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'k8s_rollout_restart', 'kubectl rollout restart <resource>/<name> on a remote host', mutating(
+  regTool(server, ctx, 'k8s_rollout_restart', 'kubectl rollout restart <resource>/<name> on a remote host', mutating(
     { host_id: z.string(), resource: z.string(), name: z.string(), namespace: z.string().optional() },
     ({ host_id, resource, name, namespace }) => `rollout restart ${resource}/${name}${namespace ? ' in namespace ' + namespace : ''} on host ${host_id}`,
     async ({ host_id, resource, name, namespace }) => {
@@ -570,7 +589,7 @@ function makeServer() {
   ));
 
   // ── background jobs ──────────────────────────────────────────────────────────
-  regTool(server, 'start_background_job', 'Start a long-running command on a remote host and return immediately; check back with job_status/job_output', mutating(
+  regTool(server, ctx, 'start_background_job', 'Start a long-running command on a remote host and return immediately; check back with job_status/job_output', mutating(
     { host_id: z.string(), command: z.string(), cwd: z.string().optional() },
     ({ host_id, command }) => `start background job \`${command}\` on host ${host_id}`,
     async ({ host_id, command, cwd }) => {
@@ -582,7 +601,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'job_status', 'Check whether a background job is still running', readOnly(
+  regTool(server, ctx, 'job_status', 'Check whether a background job is still running', readOnly(
     { host_id: z.string(), job_id: z.string() },
     async ({ host_id, job_id }) => {
       try {
@@ -592,7 +611,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'job_output', 'Tail the output log of a background job', readOnly(
+  regTool(server, ctx, 'job_output', 'Tail the output log of a background job', readOnly(
     { host_id: z.string(), job_id: z.string(), lines: z.number().optional() },
     async ({ host_id, job_id, lines }) => {
       try { return execText(await jobOutput(getHost(host_id), job_id, lines)); }
@@ -600,7 +619,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'stop_job', 'Send a signal to stop a background job', mutating(
+  regTool(server, ctx, 'stop_job', 'Send a signal to stop a background job', mutating(
     { host_id: z.string(), job_id: z.string(), signal: z.string().optional() },
     ({ job_id, signal = 'TERM' }) => `send SIG${signal} to job ${job_id}`,
     async ({ host_id, job_id, signal }) => {
@@ -609,7 +628,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'list_jobs', 'List background jobs this server knows about', readOnly(
+  regTool(server, ctx, 'list_jobs', 'List background jobs this server knows about', readOnly(
     {}, async () => {
       const js = listJobs();
       if (!js.length) return text('No background jobs.');
@@ -618,27 +637,47 @@ function makeServer() {
   ));
 
   // ── persistent shell sessions ───────────────────────────────────────────────
-  regTool(server, 'shell_open', 'Open a persistent interactive shell session on a remote host (keeps working directory/env across shell_run calls)', mutating(
+  regTool(server, ctx, 'shell_open', 'Open a persistent interactive shell session on a remote host (keeps working directory/env across shell_run calls)', readOnly(
     { host_id: z.string() },
-    ({ host_id }) => `open a persistent shell session on host ${host_id}`,
     async ({ host_id }) => {
       try { return text(`Shell session opened. Session ID: ${await shellOpen(getHost(host_id))}`); }
       catch (e) { return err(e.message); }
     }
   ));
 
-  regTool(server, 'shell_run', 'Run a command in a previously opened persistent shell session', mutating(
+  regTool(server, ctx, 'shell_run', 'Run a command in a previously opened persistent shell session', mutating(
     { session_id: z.string(), command: z.string(), timeout_ms: z.number().optional() },
     ({ session_id, command }) => `run \`${command}\` in shell session ${session_id}`,
     async ({ session_id, command, timeout_ms }) => {
       try {
         const r = await shellRun(session_id, command, timeout_ms);
-        return noteExit(text(`${r.output}${r.timedOut ? '\n[timed out waiting for completion]' : `\nExit: ${r.exitCode}`}`), r.exitCode ?? -1);
+        return noteExit(text(`${r.output}${r.timedOut ? '\n[timed out waiting for completion; use shell_read, or shell_send to answer a prompt or interrupt]' : `\nExit: ${r.exitCode}`}`), r.exitCode ?? -1);
+      } catch (e) { return err(e.message); }
+    },
+    ({ session_id, command }) => shellAtPrompt(session_id) && isReadOnly(command)
+  ));
+
+  regTool(server, ctx, 'shell_read', 'Read the latest output of a persistent shell session', readOnly(
+    { session_id: z.string(), lines: z.number().int().min(1).max(2000).optional() },
+    async ({ session_id, lines }) => {
+      try { return text(shellRead(session_id, lines) || '(no output)'); }
+      catch (e) { return err(e.message); }
+    }
+  ));
+
+  regTool(server, ctx, 'shell_send', 'Type into a persistent shell session: answer a prompt, drive an interactive program, or send a key such as C-c', mutating(
+    { session_id: z.string(), text: z.string().optional(), enter: z.boolean().optional(), key: z.enum(Object.keys(KEYS)).optional() },
+    ({ session_id, text: t, key }) => `type ${JSON.stringify(t ?? '')}${key ? ` then ${key}` : ''} into shell session ${session_id}`,
+    async ({ session_id, text: t = '', enter, key }) => {
+      try {
+        shellSend(session_id, t + (enter ? '\r' : '') + (key ? KEYS[key] : ''));
+        await new Promise(r => setTimeout(r, 400));
+        return text(shellRead(session_id, 40));
       } catch (e) { return err(e.message); }
     }
   ));
 
-  regTool(server, 'shell_close', 'Close a persistent shell session', readOnly(
+  regTool(server, ctx, 'shell_close', 'Close a persistent shell session', readOnly(
     { session_id: z.string() },
     async ({ session_id }) => {
       try { shellClose(session_id); return text(`Shell session ${session_id} closed.`); }
@@ -646,7 +685,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'list_shells', 'List open persistent shell sessions', readOnly(
+  regTool(server, ctx, 'list_shells', 'List open persistent shell sessions', readOnly(
     {}, async () => {
       const ss = listShells();
       if (!ss.length) return text('No open shell sessions.');
@@ -655,7 +694,7 @@ function makeServer() {
   ));
 
   // ── tunnels ──────────────────────────────────────────────────────────────────
-  regTool(server, 'open_tunnel', 'Open an SSH port-forward tunnel to a remote host port', mutating(
+  regTool(server, ctx, 'open_tunnel', 'Open an SSH port-forward tunnel to a remote host port', mutating(
     { host_id: z.string(), remote_port: z.number().int().min(1).max(65535), local_port: z.number().int().min(0).max(65535).optional() },
     ({ host_id, remote_port }) => `open a tunnel to ${host_id}:${remote_port}`,
     async ({ host_id, remote_port, local_port }) => {
@@ -667,7 +706,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'close_tunnel', 'Close an open SSH tunnel by ID', mutating(
+  regTool(server, ctx, 'close_tunnel', 'Close an open SSH tunnel by ID', mutating(
     { tunnel_id: z.string() },
     ({ tunnel_id }) => `close tunnel ${tunnel_id}`,
     async ({ tunnel_id }) => {
@@ -676,7 +715,7 @@ function makeServer() {
     }
   ));
 
-  regTool(server, 'list_tunnels', 'List all currently open SSH tunnels', readOnly(
+  regTool(server, ctx, 'list_tunnels', 'List all currently open SSH tunnels', readOnly(
     {}, async () => {
       const ts = listTunnels();
       if (!ts.length) return text('No active tunnels.');
@@ -684,8 +723,49 @@ function makeServer() {
     }
   ));
 
+  regTool(server, ctx, 'git_log', 'Recent commits of a remote working tree', readOnly(
+    { host_id: z.string(), cwd: z.string(), limit: z.number().int().min(1).max(500).optional() },
+    async ({ host_id, cwd, limit }) => {
+      try { return execText(await gitLog(getHost(host_id), cwd, limit)); }
+      catch (e) { return err(e.message); }
+    }
+  ));
+
+  regTool(server, ctx, 'list_services', 'List systemd services on a remote host (running by default)', readOnly(
+    { host_id: z.string(), state: z.enum(['running', 'failed', 'all']).optional() },
+    async ({ host_id, state = 'running' }) => {
+      try { return execText(await serviceList(getHost(host_id), state)); }
+      catch (e) { return err(e.message); }
+    }
+  ));
+
+  // ── web UI terminal tabs ─────────────────────────────────────────────────────
+  regTool(server, ctx, 'list_terminal_tabs', 'List the terminal tabs of the Conduit web UI and which one is active', readOnly(
+    {}, async () => {
+      try { return text(await listTerminals()); }
+      catch (e) { return err(e.message); }
+    }
+  ));
+
+  regTool(server, ctx, 'read_terminal_tab', 'Read what is on screen (and recent scrollback) in a web UI terminal tab. Defaults to the active tab', readOnly(
+    { tab: z.number().int().min(1).optional(), lines: z.number().int().min(1).max(5000).optional() },
+    async ({ tab, lines }) => {
+      try { return text(await readTerminal(tab, lines)); }
+      catch (e) { return err(e.message); }
+    }
+  ));
+
+  regTool(server, ctx, 'send_terminal_tab', 'Type into a web UI terminal tab, where the operator can watch it happen. Set enter to run the line', mutating(
+    { tab: z.number().int().min(1), text: z.string().optional(), enter: z.boolean().optional(), key: z.enum(Object.keys(KEYS)).optional() },
+    ({ tab, text: t, enter, key }) => `type ${JSON.stringify(t ?? '')}${enter ? ' and press Enter' : ''}${key ? ` then ${key}` : ''} in terminal tab ${tab}`,
+    async ({ tab, text: t, enter, key }) => {
+      try { return text(await sendTerminal(tab, { text: t, enter, key })); }
+      catch (e) { return err(e.message); }
+    }
+  ));
+
   // ── audit log ────────────────────────────────────────────────────────────────
-  regTool(server, 'get_audit_log', 'Show recent Conduit tool-call audit log entries', readOnly(
+  regTool(server, ctx, 'get_audit_log', 'Show recent Conduit tool-call audit log entries', readOnly(
     { lines: z.number().optional() },
     async ({ lines }) => {
       const entries = readAuditLog(lines ?? 100);
@@ -725,15 +805,34 @@ async function handle(req, res) {
     if (!isAuthorized(req)) return json({ error: 'Unauthorized' }, 401);
     if (req.method === 'GET' && !parts[2]) return json({ enabled: approvalMode() === 'dashboard', requests: listApprovals() });
     if (req.method === 'POST' && parts[2]) {
+      // A person decides. The API key is not enough: an agent that can read the
+      // container's environment would otherwise approve its own requests.
+      const user = currentUser(req);
+      if (!user) return json({ error: 'Sign in to approve or deny' }, 401);
       try {
         const { approve } = JSON.parse(await readBody(req, 4096));
         decideApproval(parts[2], approve === true);
-        auditLog({ tool: 'dashboard_approval', id: parts[2], approved: approve === true, ok: true });
+        auditLog({ tool: 'dashboard_approval', id: parts[2], approved: approve === true, by: user.username, ok: true });
         return json({ ok: true });
       } catch (e) { return json({ error: e.message }, e.status || 400); }
     }
     res.writeHead(404).end();
     return;
+  }
+
+  if (parts[0] === 'api' && parts[1] === 'activity' && req.method === 'GET') {
+    if (!currentUser(req)) return json({ error: 'Unauthorized' }, 401);
+    const entries = readAuditLog(100).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
+    return json({ entries: entries.reverse() });
+  }
+
+  // The UI says which tab is in front, so agents can ask for "the active tab".
+  if (parts[0] === 'api' && parts[1] === 'active-tab' && req.method === 'POST') {
+    if (!isAuthorized(req)) return json({ error: 'Unauthorized' }, 401);
+    try {
+      setActiveTab(JSON.parse(await readBody(req, 4096)));
+      return json({ ok: true });
+    } catch (e) { return json({ error: e.message }, e.status || 400); }
   }
 
   // REST: /api/hosts holds SSH credentials, so it needs dashboard credentials.
@@ -796,9 +895,10 @@ async function handle(req, res) {
       catch { parsedBody = raw; }
     }
 
-    const mcpServer = makeServer();
+    const ctx = { gone: false, name: nameHosts };
+    const mcpServer = makeServer(ctx);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    res.on('close', () => { transport.close(); mcpServer.close(); });
+    res.on('close', () => { ctx.gone = true; transport.close(); mcpServer.close(); });
 
     try {
       await mcpServer.connect(transport);

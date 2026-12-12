@@ -8,6 +8,9 @@ const git = (cwd, args) => `git -c core.fsmonitor=false -C ${shQuote(cwd)} ${arg
 export const gitStatus = (h, cwd) =>
   sshExec(h, git(cwd, '-c color.ui=false status --porcelain=v1 -b'));
 
+export const gitLog = (h, cwd, limit = 30) =>
+  sshExec(h, `git -C ${shQuote(cwd)} --no-pager log -n ${Math.trunc(limit)} --date=iso --pretty=format:'%h  %ad  %an  %s'`);
+
 export const gitDiff = (h, cwd, { staged = false, path } = {}) =>
   sshExec(h, git(cwd, `-c color.ui=false diff --no-ext-diff --no-textconv ${staged ? '--cached' : ''} ${path ? '-- ' + shQuote(path) : ''}`));
 

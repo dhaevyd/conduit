@@ -1,6 +1,6 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,14 +12,15 @@ import { applyEdit } from '../files.js';
 const MCP = 'm'.repeat(32);
 const DASH = 'd'.repeat(32);
 const auth = { Authorization: `Bearer ${DASH}` };
-let dir, ssh, srv, base, client, hostId;
+let dir, ssh, srv, base, client, hostId, session;
 
 async function startServer(env) {
   const port = 20000 + Math.floor(Math.random() * 20000);
   const child = spawn('node', [fileURLToPath(new URL('../server.js', import.meta.url))], {
     env: { PATH: process.env.PATH, PORT: String(port), MCP_SECRET: MCP, DASHBOARD_SECRET: DASH,
       CONDUIT_HOSTS_KEY: 'k'.repeat(32), HOSTS_FILE: join(dir, 'hosts.yaml'),
-      AUDIT_LOG_FILE: join(dir, 'audit.log'), CONDUIT_DB: join(dir, 'conduit.db'), ...env },
+      AUDIT_LOG_FILE: join(dir, 'audit.log'), CONDUIT_DB: join(dir, 'conduit.db'),
+      CONDUIT_APPROVAL_WAIT_SECONDS: '0', TMUX_TMPDIR: dir, ...env },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   let log = '';
@@ -32,7 +33,11 @@ const call = async (name, args) => (await client.callTool({ name, arguments: arg
 before(async () => {
   dir = sandbox();
   ssh = await fakeSsh(dir);
-  ({ child: srv, base } = await startServer({ CONDUIT_APPROVAL: 'dashboard' }));
+  let setupCode;
+  ({ child: srv, base, setupCode } = await startServer({ CONDUIT_APPROVAL: 'dashboard', CONDUIT_DB: join(dir, 'main.db') }));
+  const setup = await fetch(`${base}/api/setup`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: setupCode, username: 'op', password: 'operator password' }) });
+  session = { Cookie: setup.headers.get('set-cookie').split(';')[0] };
   const r = await fetch(`${base}/api/hosts`, { method: 'POST', headers: auth,
     body: JSON.stringify({ label: 'test', ...ssh.host }) });
   hostId = (await r.json()).hosts[0].id;
@@ -84,18 +89,71 @@ test('the agent cannot approve itself in dashboard mode', async () => {
   const first = await call('run_command', args);
   assert.match(first, /APPROVAL REQUIRED/);
   assert.equal(exists(dir, 'approved'), false);
-  const id = first.match(/request ([0-9a-f-]{36})/)[1];
+  const id = first.match(/Request ([0-9a-f-]{36})/)[1];
 
   const noAuth = await fetch(`${base}/api/approvals/${id}`, { method: 'POST', body: '{"approve":true}' });
   assert.equal(noAuth.status, 401);
   const list = await (await fetch(`${base}/api/approvals`, { headers: auth })).json();
   assert.equal(list.requests[0].args.command, 'touch approved');
-  await fetch(`${base}/api/approvals/${id}`, { method: 'POST', headers: auth, body: '{"approve":true}' });
+  const byKey = await fetch(`${base}/api/approvals/${id}`, { method: 'POST', headers: auth, body: '{"approve":true}' });
+  assert.equal(byKey.status, 401, 'the API key cannot approve');
+  await fetch(`${base}/api/approvals/${id}`, { method: 'POST', headers: session, body: '{"approve":true}' });
 
   assert.match(await call('run_command', { ...args, command: 'touch other' }), /APPROVAL REQUIRED/);
   assert.match(await call('run_command', args), /Exit: 0/);
   assert.ok(exists(dir, 'approved'));
   assert.match(await call('run_command', args), /APPROVAL REQUIRED/, 'approval is single use');
+});
+
+test('read-only commands run without approval', async () => {
+  assert.match(await call('run_command', { host_id: hostId, command: 'echo hello | cat' }), /hello\s+Exit: 0/);
+  assert.match(await call('run_script', { host_id: hostId, script: 'uname\nwhoami' }), /Exit: 0/);
+  assert.match(await call('run_command', { host_id: hostId, command: 'echo x > written' }), /APPROVAL REQUIRED/);
+  assert.equal(exists(dir, 'written'), false);
+});
+
+test('shell sessions: reads run, and nothing is auto-run while a program holds the input', async () => {
+  const session_id = (await call('shell_open', { host_id: hostId })).match(/ID: (\S+)/)[1];
+  assert.match(await call('shell_run', { session_id, command: 'echo from-shell' }), /from-shell[\s\S]*Exit: 0/);
+  assert.match(await call('shell_run', { session_id, command: 'sleep 3', timeout_ms: 1000 }), /timed out/);
+  assert.match(await call('shell_run', { session_id, command: 'echo next' }), /APPROVAL REQUIRED/);
+  await call('shell_close', { session_id });
+});
+
+test('a waiting call runs as soon as the operator approves it', async () => {
+  const other = await startServer({ CONDUIT_APPROVAL: 'dashboard', CONDUIT_DB: join(dir, 'main.db'), CONDUIT_APPROVAL_WAIT_SECONDS: '20' });
+  const c = new Client({ name: 'test', version: '1' });
+  await c.connect(new StreamableHTTPClientTransport(new URL(`${other.base}/mcp/${MCP}`)));
+  try {
+    const pending = c.callTool({ name: 'run_command', arguments: { host_id: hostId, command: 'touch waited' } });
+    let request;
+    for (let i = 0; i < 40 && !request; i++) {
+      await new Promise(r => setTimeout(r, 100));
+      request = (await (await fetch(`${other.base}/api/approvals`, { headers: session })).json()).requests[0];
+    }
+    assert.equal(exists(dir, 'waited'), false);
+    await fetch(`${other.base}/api/approvals/${request.id}`, { method: 'POST', headers: session, body: '{"approve":true}' });
+    assert.match((await pending).content[0].text, /Exit: 0/);
+    assert.ok(exists(dir, 'waited'));
+  } finally { await c.close(); other.child.kill(); }
+});
+
+test('terminal tabs can be listed and read; typing needs approval', async () => {
+  const env = { ...process.env, TMUX_TMPDIR: dir, TMUX: '' };
+  execFileSync('tmux', ['new-session', '-d', '-s', 'tab-1', '-c', dir, 'sh'], { env });
+  try {
+    execFileSync('tmux', ['send-keys', '-t', '=tab-1:', 'echo on-screen-$((40+2))', 'Enter'], { env });
+    await fetch(`${base}/api/active-tab`, { method: 'POST', headers: session, body: JSON.stringify({ slot: 1, tabs: [{ slot: 1, label: 'Citadel' }] }) });
+    assert.match(await call('list_terminal_tabs', {}), /1 \*  open as "Citadel"/);
+    assert.match(await call('read_terminal_tab', {}), /on-screen-42/);
+    assert.match(await call('send_terminal_tab', { tab: 1, text: 'touch typed', enter: true }), /APPROVAL REQUIRED/);
+    const { requests } = await (await fetch(`${base}/api/approvals`, { headers: session })).json();
+    const request = requests.find(r => r.tool === 'send_terminal_tab');
+    await fetch(`${base}/api/approvals/${request.id}`, { method: 'POST', headers: session, body: '{"approve":true}' });
+    assert.match(await call('send_terminal_tab', { tab: 1, text: 'touch typed', enter: true }), /touch typed/);
+    for (let i = 0; i < 20 && !exists(dir, 'typed'); i++) await new Promise(r => setTimeout(r, 100));
+    assert.ok(exists(dir, 'typed') || /touch typed/.test(await call('read_terminal_tab', { tab: 1 })));
+  } finally { execFileSync('tmux', ['kill-server'], { env }); }
 });
 
 test('audit log records commands and whether they ran', () => {

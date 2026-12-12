@@ -5,6 +5,8 @@ import {
   generateAuthenticationOptions, verifyAuthenticationResponse,
 } from '@simplewebauthn/server';
 import * as auth from './auth.js';
+import { terminalAccess } from './terminal.js';
+import { setSetting } from './auth.js';
 import { approvalMode, approvalLocked, setApprovalMode } from './approval.js';
 import { auditLog } from './audit.js';
 
@@ -172,6 +174,7 @@ export async function handleAuth(req, res, parts, { json, readBody }) {
           sessions: auth.sessionsFor(user.id, token),
           users: auth.listUsers().map(u => ({ id: u.id, username: u.username, createdAt: u.created_at, self: u.id === user.id })),
           approval: { mode: approvalMode(), locked: approvalLocked() },
+          agentTerminal: terminalAccess(),
           passkeys: auth.passkeysFor(user.id).map(p => ({ id: p.id, name: p.name, site: p.rp_id, createdAt: p.created_at, lastUsedAt: p.last_used_at })),
         }), true;
       }
@@ -190,6 +193,13 @@ export async function handleAuth(req, res, parts, { json, readBody }) {
         await recheck(password);
         setApprovalMode(mode);
         auditLog({ tool: 'web_approval_mode', user: user.username, mode, ok: true });
+        return json({ ok: true }), true;
+      }
+      if (action === 'agent-terminal' && post) {
+        const { enabled, password } = await body();
+        await recheck(password);
+        setSetting('agent_terminal', enabled === true ? 'on' : 'off');
+        auditLog({ tool: 'web_agent_terminal', user: user.username, enabled: enabled === true, ok: true });
         return json({ ok: true }), true;
       }
       if (action === 'users' && !step && post) {

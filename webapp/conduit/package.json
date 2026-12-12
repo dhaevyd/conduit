@@ -2,16 +2,17 @@
   "name": "conduit",
   "version": "1.0.0",
   "description": "",
-  "main": "vite.config.js",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "devDependencies": {
+    "typescript": "^5.9.3",
     "vite": "^8.4.2"
   },
   "dependencies": {
@@ -21,5 +22,6 @@
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-web-links": "^0.11.0",
     "@xterm/xterm": "^5.5.0"
-  }
+  },
+  "type": "module"
 }

@@ -13,3 +13,6 @@ export async function serviceAction(h, service, action) {
   // Deliberately no sudo: whether the SSH user may manage services is host config.
   return sshExec(h, `systemctl ${action} -- ${operand(service, 'service')}`);
 }
+
+export const serviceList = (h, state) =>
+  sshExec(h, `systemctl list-units --type=service --no-pager --plain ${state === 'all' ? '--all' : `--state=${state}`}`);
