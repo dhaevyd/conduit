@@ -397,8 +397,6 @@
       justify-content: center;
     }
     #modal-overlay.open { display: flex; }
-    #secret-overlay { display: none; }
-    #secret-overlay.open { display: flex; }
 
     #modal {
       background: var(--surface);
@@ -595,7 +593,6 @@
           <p>SSH servers available to Conduit and connected agents</p>
         </div>
         <div style="display:flex; gap:8px;">
-          <button class="btn-ghost" id="btn-reset-secret" title="Change dashboard key">🔑</button>
           <button class="btn-primary" id="btn-add-host">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
               <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
@@ -660,24 +657,6 @@
       <div class="modal-actions">
         <button type="button" class="btn-ghost" id="modal-cancel">Cancel</button>
         <button type="submit" class="btn-primary" id="modal-save">Save host</button>
-      </div>
-    </form>
-  </div>
-</div>
-
-<!-- Dashboard secret gate (separate from the MCP secret) -->
-<div id="secret-overlay" style="position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:200; align-items:center; justify-content:center;">
-  <div style="background:var(--surface); border:1px solid var(--border); border-radius:12px; width:380px; max-width:calc(100vw - 32px); padding:24px;">
-    <h2 style="font-size:15px; font-weight:600; margin-bottom:8px; color:var(--fg);">Connect to Conduit</h2>
-    <p style="font-size:12px; color:var(--muted); margin-bottom:16px;">Enter this instance's dashboard key to manage hosts.</p>
-    <form id="secret-form" autocomplete="off">
-      <div class="form-group">
-        <label>Dashboard key</label>
-        <input id="secret-input" type="password" placeholder="DASHBOARD_SECRET" required />
-      </div>
-      <p id="secret-error" style="font-size:12px; color:var(--red); min-height:16px; margin-bottom:4px;"></p>
-      <div class="modal-actions">
-        <button type="submit" class="btn-primary">Connect</button>
       </div>
     </form>
   </div>
@@ -867,9 +846,7 @@ function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
       // A closed socket is often a lost login rather than a network blip.
       // If the session is gone, stop retrying and ask for the key instead.
       if (!(await sessionActive())) {
-        term.writeln('\r\n\x1b[33m[conduit] not logged in — enter the dashboard key to reconnect.\x1b[0m');
-        showSecretForm('Log in to use terminals.');
-        return;
+        term.writeln('\r\n\x1b[33m[conduit] Conduit API is unreachable — retrying…\x1b[0m');
       }
       term.writeln('\r\n\x1b[33m[conduit] disconnected — reconnecting…\x1b[0m');
       setTimeout(connect, 2000);
@@ -1000,8 +977,7 @@ document.addEventListener('keydown', e => {
 });
 
 // ── Hosts ──
-// The API is same-origin. Log in once with the dashboard key; the server sets
-// an HttpOnly session cookie, so the key is never kept in the page or storage.
+// The API is same-origin; the web server authenticates requests, so the page needs no key.
 function authHeaders(extra = {}) { return extra; }
 
 // True when the browser holds a valid session cookie.
@@ -1017,7 +993,7 @@ async function sessionActive() {
 async function loadHosts() {
   try {
     const r = await fetch(`${MCP_API}/api/hosts`, { headers: authHeaders(), credentials: 'same-origin' });
-    if (r.status === 401) { showSecretForm(); hostsCache = []; renderHosts([]); return; }
+    if (r.status === 401) { showConnectionError(AUTH_ERR); hostsCache = []; renderHosts([]); return; }
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const { hosts } = await r.json();
     hostsCache = hosts || [];
@@ -1145,7 +1121,7 @@ document.getElementById('host-form').addEventListener('submit', async e => {
   try {
     const url = editingHostId ? `${MCP_API}/api/hosts/${editingHostId}` : `${MCP_API}/api/hosts`;
     const r = await fetch(url, { method: editingHostId ? 'PUT' : 'POST', headers: authHeaders({'Content-Type':'application/json'}), body: JSON.stringify(payload) });
-    if (r.status === 401) { showSecretForm('That key was rejected. Try again.'); return; }
+    if (r.status === 401) { showConnectionError(AUTH_ERR); return; }
     if (!r.ok) {
       const d = await r.json().catch(() => ({}));
       alert('Could not save host: ' + (d.error || `HTTP ${r.status}`));
@@ -1159,47 +1135,27 @@ document.getElementById('host-form').addEventListener('submit', async e => {
 async function deleteHost(id) {
   if (!confirm('Delete this host?')) return;
   const r = await fetch(`${MCP_API}/api/hosts/${id}`, { method: 'DELETE', headers: authHeaders() });
-  if (r.status === 401) { showSecretForm('That key was rejected. Try again.'); return; }
+  if (r.status === 401) { showConnectionError(AUTH_ERR); return; }
   if (!r.ok) { alert(`Could not delete host (HTTP ${r.status})`); return; }
   loadHosts();
 }
 
-function showSecretForm(message) {
-  document.getElementById('secret-error').textContent = message || '';
-  document.getElementById('secret-overlay').classList.add('open');
-  document.getElementById('secret-input').focus();
-}
+const AUTH_ERR = 'Conduit rejected the server key. Check DASHBOARD_SECRET on the server.';
 
-document.getElementById('secret-form').addEventListener('submit', async e => {
-  e.preventDefault();
-  const val = document.getElementById('secret-input').value.trim();
-  if (!val) return;
-  try {
-    const r = await fetch(`${MCP_API}/api/login`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ secret: val }),
-    });
-    if (!r.ok) {
-      const d = await r.json().catch(() => ({}));
-      document.getElementById('secret-error').textContent = d.error || `Login failed (HTTP ${r.status})`;
-      return;
-    }
-  } catch (err) {
-    document.getElementById('secret-error').textContent = 'Could not reach Conduit: ' + err.message;
-    return;
+// Connection status banner. The browser never holds the dashboard key: the web
+// server adds it to API requests, so there is nothing for the user to enter.
+function showConnectionError(message) {
+  let el = document.getElementById('conn-banner');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'conn-banner';
+    el.setAttribute('role', 'status');
+    el.style.cssText = 'position:fixed; top:0; left:0; right:0; z-index:300; padding:8px 14px; font-size:13px; background:#7f1d1d; color:#fff; text-align:center; display:none;';
+    document.body.appendChild(el);
   }
-  document.getElementById('secret-overlay').classList.remove('open');
-  document.getElementById('secret-input').value = '';
-  if (!tabs.length) openTab();
-  loadHosts();
-});
-
-document.getElementById('btn-reset-secret').addEventListener('click', async () => {
-  await fetch(`${MCP_API}/api/logout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
-  showSecretForm('Logged out. Enter the dashboard key to sign in again.');
-});
+  el.textContent = message || '';
+  el.style.display = message ? 'block' : 'none';
+}
 
 // ── Mobile bottom nav ──
 document.querySelectorAll('#mobile-nav .mob-nav-btn[data-view]').forEach(btn => {
@@ -1376,12 +1332,13 @@ document.getElementById('terminal-area').addEventListener('touchend', async e =>
 // ── Init ──
 // Terminals need a session, so open the first tab only once we're logged in.
 async function startApp() {
-  if (await sessionActive()) {
-    openTab();
-    loadHosts();
-  } else {
-    showSecretForm();
+  while (!(await sessionActive())) {
+    showConnectionError('Cannot reach the Conduit API. Retrying…');
+    await new Promise(r => setTimeout(r, 3000));
   }
+  showConnectionError('');
+  if (!tabs.length) openTab();
+  loadHosts();
 }
 startApp();
 </script>
