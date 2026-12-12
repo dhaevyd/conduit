@@ -8,7 +8,9 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     port: 54200,
-    allowedHosts: ['.d4rkcyber.com', 'localhost', 'nigbati.d4rkcyber.com'],
+    // Comma-separated hostnames allowed to reach the dev server, e.g.
+    // CONDUIT_ALLOWED_HOSTS=myhost.example.com,.example.com
+    allowedHosts: ['localhost', ...(process.env.CONDUIT_ALLOWED_HOSTS || '').split(',').map(s => s.trim()).filter(Boolean)],
     proxy: {
       '/api':    { target: WEB, changeOrigin: true, ws: false },
       '/mcp':    { target: WEB, changeOrigin: true, ws: false },

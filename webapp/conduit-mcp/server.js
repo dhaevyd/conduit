@@ -57,7 +57,47 @@ function secretsMatch(a, b) {
 // agent endpoint. Accept it via:
 //   Authorization: Bearer <secret>   (preferred)
 //   X-Conduit-Secret: <secret>       (fallback for simple clients)
+// Browser sessions: the web UI logs in once with the dashboard key and gets an
+// HttpOnly session cookie, so the key is never stored in the page or browser.
+// Sessions live in memory (a restart logs everyone out) and expire after 12h.
+const SESSION_COOKIE = 'conduit_session';
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const sessions = new Map(); // token -> expiresAt
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function sessionValid(req) {
+  const token = parseCookies(req)[SESSION_COOKIE];
+  if (!token) return false;
+  const exp = sessions.get(token);
+  if (!exp || exp < Date.now()) { sessions.delete(token); return false; }
+  return true;
+}
+
+function sessionCookie(req, token, maxAgeSec) {
+  const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${secure}`;
+}
+
+// Simple login throttle: at most 10 attempts per IP per minute.
+const loginAttempts = new Map(); // ip -> { count, windowStart }
+function loginAllowed(ip) {
+  const now = Date.now();
+  const rec = loginAttempts.get(ip);
+  if (!rec || now - rec.windowStart > 60_000) { loginAttempts.set(ip, { count: 1, windowStart: now }); return true; }
+  rec.count += 1;
+  return rec.count <= 10;
+}
+
 function isAuthorized(req) {
+  if (sessionValid(req)) return true;
   const auth = req.headers['authorization'] || '';
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : '';
   const headerSecret = req.headers['x-conduit-secret'] || '';
@@ -674,6 +714,39 @@ const httpServer = http.createServer(async (req, res) => {
 
   if (url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' }).end('ok');
+    return;
+  }
+
+  // Browser session endpoints used by the web UI (same origin via the proxy).
+  if (parts[0] === 'api' && (parts[1] === 'login' || parts[1] === 'logout' || parts[1] === 'session')) {
+    const json = (data, status = 200, extraHeaders = {}) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', ...extraHeaders });
+      res.end(JSON.stringify(data));
+    };
+    if (parts[1] === 'session' && req.method === 'GET') {
+      // 200 when logged in, 401 otherwise — nginx uses this as its auth check for /ttyd.
+      return sessionValid(req) ? json({ authenticated: true }) : json({ authenticated: false }, 401);
+    }
+    if (parts[1] === 'logout' && req.method === 'POST') {
+      const token = parseCookies(req)[SESSION_COOKIE];
+      if (token) sessions.delete(token);
+      return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie(req, '', 0) });
+    }
+    if (parts[1] === 'login' && req.method === 'POST') {
+      const ip = req.socket.remoteAddress || 'unknown';
+      if (!loginAllowed(ip)) return json({ error: 'Too many attempts. Wait a minute.' }, 429);
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      let given = '';
+      try { given = JSON.parse(raw).secret || ''; } catch { /* handled below */ }
+      if (!secretsMatch(given, DASHBOARD_SECRET)) return json({ error: 'Wrong key' }, 401);
+      const token = crypto.randomBytes(32).toString('hex');
+      sessions.set(token, Date.now() + SESSION_TTL_MS);
+      return json({ ok: true }, 200, {
+        'Set-Cookie': sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000)),
+      });
+    }
+    res.writeHead(405).end();
     return;
   }
 

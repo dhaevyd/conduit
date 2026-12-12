@@ -64,8 +64,10 @@ before starting the stack:
 | Variable           | Required | Purpose                                                        |
 |--------------------|----------|------------------------------------------------------------------|
 | `MCP_SECRET`        | yes      | Path segment gating the MCP endpoint (`/mcp/<MCP_SECRET>`). Min 16 chars. |
-| `DASHBOARD_SECRET`  | yes      | Bearer/header secret gating the `/api/hosts` REST API. Min 16 chars, and **must be different from `MCP_SECRET`** — the two endpoints are kept on separate credentials on purpose. |
+| `DASHBOARD_SECRET`  | yes      | Secret gating the `/api/hosts` REST API and the web UI. The UI logs in with it once and gets an HttpOnly session cookie (12h, in-memory, so a restart logs everyone out); `/ttyd` terminals require that session. Min 16 chars, and **must be different from `MCP_SECRET`** — the two endpoints are kept on separate credentials on purpose. |
 | `CONDUIT_HOSTS_KEY` | yes if using passwords | Encrypts saved host passwords at rest (AES-256-GCM). Required before saving any host password. Generate with `openssl rand -base64 32`. Losing it makes stored passwords unrecoverable; existing plaintext passwords still read and are encrypted on the next save. |
+| `CONDUIT_ALLOWED_HOSTS` | no   | Comma-separated hostnames the Vite dev server accepts (e.g. `dash.example.com,.example.com`). Dev only; `localhost` is always allowed. |
+| `MCP_UPSTREAM`      | no       | Where `conduit-home` proxies `/api` (default `http://conduit-mcp:8932`). Set it only if the API runs somewhere other than the compose service. |
 | `HOSTS_FILE`        | no       | Path to the YAML file storing host inventory (default `./config/hosts.yaml`). |
 | `WEB_PORT`          | no       | Host port for the terminal UI (default `3000`). |
 | `MCP_PORT`          | no       | Host port for the MCP/REST server (default `8932`). |

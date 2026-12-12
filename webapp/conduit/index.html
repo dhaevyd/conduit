@@ -740,7 +740,8 @@ import { WebglAddon }    from 'https://cdn.jsdelivr.net/npm/@xterm/addon-webgl@0
 
 // ── Config ──
 const MAX_SLOTS = Number(window.MAX_SLOTS) || 10;
-const MCP_API   = window.MCP_API_URL || 'https://nigbati.d4rkcyber.com';
+// Same-origin by default: the UI is served by conduit-home, which proxies /api.
+const MCP_API   = window.MCP_API_URL || '';
 
 const THEME = {
   background:  '#1a1b26',
@@ -818,7 +819,7 @@ function sshCommandFor(host) {
 
 function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const base  = MCP_API.replace(/^https?/, proto);
+  const base  = (MCP_API || location.origin).replace(/^https?/, proto);
   const url   = `${base}/ttyd/${slot}/ws`;
 
   let ws;
@@ -993,20 +994,14 @@ document.addEventListener('keydown', e => {
 });
 
 // ── Hosts ──
-// /api/hosts requires DASHBOARD_SECRET (separate from the MCP secret).
-// We ask for it once and keep it in localStorage, like a connect screen.
-function dashboardSecret() { return localStorage.getItem('conduit_dashboard_secret') || ''; }
-function setDashboardSecret(s) { localStorage.setItem('conduit_dashboard_secret', s); }
-function authHeaders(extra = {}) {
-  const s = dashboardSecret();
-  return s ? { ...extra, 'Authorization': `Bearer ${s}` } : extra;
-}
+// The API is same-origin. Log in once with the dashboard key; the server sets
+// an HttpOnly session cookie, so the key is never kept in the page or storage.
+function authHeaders(extra = {}) { return extra; }
 
 async function loadHosts() {
-  if (!dashboardSecret()) { showSecretForm(); hostsCache = []; renderHosts([]); return; }
   try {
-    const r = await fetch(`${MCP_API}/api/hosts`, { headers: authHeaders() });
-    if (r.status === 401) { showSecretForm('That key was rejected. Try again.'); hostsCache = []; renderHosts([]); return; }
+    const r = await fetch(`${MCP_API}/api/hosts`, { headers: authHeaders(), credentials: 'same-origin' });
+    if (r.status === 401) { showSecretForm(); hostsCache = []; renderHosts([]); return; }
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const { hosts } = await r.json();
     hostsCache = hosts || [];
@@ -1159,19 +1154,34 @@ function showSecretForm(message) {
   document.getElementById('secret-input').focus();
 }
 
-document.getElementById('secret-form').addEventListener('submit', e => {
+document.getElementById('secret-form').addEventListener('submit', async e => {
   e.preventDefault();
   const val = document.getElementById('secret-input').value.trim();
   if (!val) return;
-  setDashboardSecret(val);
+  try {
+    const r = await fetch(`${MCP_API}/api/login`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: val }),
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      document.getElementById('secret-error').textContent = d.error || `Login failed (HTTP ${r.status})`;
+      return;
+    }
+  } catch (err) {
+    document.getElementById('secret-error').textContent = 'Could not reach Conduit: ' + err.message;
+    return;
+  }
   document.getElementById('secret-overlay').classList.remove('open');
   document.getElementById('secret-input').value = '';
   loadHosts();
 });
 
-document.getElementById('btn-reset-secret').addEventListener('click', () => {
-  localStorage.removeItem('conduit_dashboard_secret');
-  showSecretForm('Enter the dashboard key for this Conduit instance.');
+document.getElementById('btn-reset-secret').addEventListener('click', async () => {
+  await fetch(`${MCP_API}/api/logout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+  showSecretForm('Logged out. Enter the dashboard key to sign in again.');
 });
 
 // ── Mobile bottom nav ──
