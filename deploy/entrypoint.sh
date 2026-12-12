@@ -120,5 +120,11 @@ NGINX
 
 nginx -t >/dev/null 2>&1 || { log "nginx config invalid"; nginx -t; exit 1; }
 
+log "Waiting for the API on :${PORT}..."
+for _ in $(seq 1 60); do
+  if curl -s -o /dev/null "http://127.0.0.1:${PORT}/api/session"; then break; fi
+  sleep 0.5
+done
+
 log "Starting nginx on :80"
 exec nginx -g 'daemon off;'
