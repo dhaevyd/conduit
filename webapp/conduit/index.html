@@ -813,34 +813,46 @@ function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
 
+    // ttyd wire protocol (client -> server): the FIRST message is plain JSON
+    // (no command byte — the leading '{' itself marks it as the init/auth
+    // message); after that, '0' + data = INPUT, '1' + json = RESIZE_TERMINAL.
+    // ('2'/'3' are PAUSE/RESUME flow control — never send those ourselves.)
+    // Server -> client: '0' = OUTPUT, '1' = SET_WINDOW_TITLE, '2' = SET_PREFERENCES.
+    // An earlier version of this code had these swapped (resize was sent as
+    // '2', which ttyd reads as PAUSE — so the server silently stopped sending
+    // any output right after every connection).
+    const td = new TextDecoder();
+
     ws.onopen = () => {
-      ws.send('0' + JSON.stringify({ AuthToken: '' }));
       const { cols, rows } = term;
-      ws.send('2' + JSON.stringify({ columns: cols, rows }));
+      ws.send(JSON.stringify({ AuthToken: '', columns: cols, rows }));
       // Give the shell a beat to be ready for input before auto-typing the
       // SSH command, so "Open terminal" on a host actually connects to it
       // instead of landing on a blank local shell.
-      if (initialCommand) setTimeout(() => ws?.readyState === 1 && ws.send('1' + initialCommand), 300);
+      if (initialCommand) setTimeout(() => ws?.readyState === 1 && ws.send('0' + initialCommand), 300);
     };
 
     ws.onmessage = ({ data }) => {
+      let cmd, text, bytes;
       if (typeof data === 'string') {
-        const type = data[0], payload = data.slice(1);
-        if (type === '1') {
-          term.write(payload);
-          if (pw) {
-            pwTail = (pwTail + payload).slice(-200);
-            // Strip ANSI colour codes before matching "...password:" at the prompt.
-            if (/password[^\r\n]*:\s*$/i.test(pwTail.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''))) {
-              ws.send('1' + pw + '\r');
-              pw = null;
-              pwTail = '';
-            }
-          }
-        }
+        cmd = data[0];
+        text = data.slice(1);
       } else {
-        // binary frame — raw output
-        term.write(new Uint8Array(data));
+        const buf = new Uint8Array(data);
+        cmd = String.fromCharCode(buf[0]);
+        bytes = buf.subarray(1);
+        text = td.decode(bytes);
+      }
+      if (cmd !== '0') return; // ignore SET_WINDOW_TITLE / SET_PREFERENCES
+      term.write(bytes || text);
+      if (pw) {
+        pwTail = (pwTail + text).slice(-200);
+        // Strip ANSI colour codes before matching "...password:" at the prompt.
+        if (/password[^\r\n]*:\s*$/i.test(pwTail.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''))) {
+          ws.send('0' + pw + '\r');
+          pw = null;
+          pwTail = '';
+        }
       }
     };
 
@@ -860,14 +872,14 @@ function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
 
   connect();
 
-  // keyboard → ttyd
-  term.onData(d => ws?.readyState === 1 && ws.send('1' + d));
+  // keyboard → ttyd (command '0' = INPUT)
+  term.onData(d => ws?.readyState === 1 && ws.send('0' + d));
 
-  // resize → ttyd + fit
+  // resize → ttyd + fit (command '1' = RESIZE_TERMINAL)
   const ro = new ResizeObserver(() => {
     fit.fit();
     if (ws?.readyState === 1) {
-      ws.send('2' + JSON.stringify({ columns: term.cols, rows: term.rows }));
+      ws.send('1' + JSON.stringify({ columns: term.cols, rows: term.rows }));
     }
   });
   ro.observe(term.element.closest('.term-pane'));
