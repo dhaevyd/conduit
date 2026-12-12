@@ -895,6 +895,8 @@ async function fetchSavedPassword(host) {
 }
 
 async function openTab(host) {
+  // Only a saved host object counts; a click event or other value means a plain shell.
+  if (!host || typeof host !== 'object' || !('id' in host)) host = null;
   const autoPassword = await fetchSavedPassword(host);
   const usedSlots = tabs.map(t => t.slot);
   let slot = null;
@@ -964,7 +966,7 @@ function renderTabs() {
   });
 }
 
-document.getElementById('btn-new-tab').addEventListener('click', openTab);
+document.getElementById('btn-new-tab').addEventListener('click', () => openTab());
 
 // Keyboard shortcuts
 document.addEventListener('keydown', e => {
