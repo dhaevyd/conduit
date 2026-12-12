@@ -65,6 +65,7 @@ before starting the stack:
 |--------------------|----------|------------------------------------------------------------------|
 | `MCP_SECRET`        | yes      | Path segment gating the MCP endpoint (`/mcp/<MCP_SECRET>`). Min 16 chars. |
 | `DASHBOARD_SECRET`  | yes      | Bearer/header secret gating the `/api/hosts` REST API. Min 16 chars, and **must be different from `MCP_SECRET`** — the two endpoints are kept on separate credentials on purpose. |
+| `CONDUIT_HOSTS_KEY` | yes if using passwords | Encrypts saved host passwords at rest (AES-256-GCM). Required before saving any host password. Generate with `openssl rand -base64 32`. Losing it makes stored passwords unrecoverable; existing plaintext passwords still read and are encrypted on the next save. |
 | `HOSTS_FILE`        | no       | Path to the YAML file storing host inventory (default `./config/hosts.yaml`). |
 | `WEB_PORT`          | no       | Host port for the terminal UI (default `3000`). |
 | `MCP_PORT`          | no       | Host port for the MCP/REST server (default `8932`). |

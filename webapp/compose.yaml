@@ -24,6 +24,10 @@ services:
       PORT: "8932"
       MCP_SECRET: "${MCP_SECRET}"
       DASHBOARD_SECRET: "${DASHBOARD_SECRET}"
+      # Encrypts saved host passwords at rest. Required before saving any
+      # host password. Keep it out of git; losing it makes stored passwords
+      # unrecoverable.
+      CONDUIT_HOSTS_KEY: "${CONDUIT_HOSTS_KEY}"
       HOSTS_FILE: "/config/hosts.yaml"
       AUDIT_LOG_FILE: "/config/audit.log"
       # Off by default: state-changing tools (write/delete/exec/restart/
