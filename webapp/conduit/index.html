@@ -1338,15 +1338,28 @@ document.getElementById('terminal-area').addEventListener('touchend', async e =>
 
 // ── Init ──
 // Terminals need a session, so open the first tab only once we're logged in.
+// Surface JS errors on screen so a problem is visible without DevTools.
+window.addEventListener('error', (e) => {
+  showConnectionError(`JS error: ${e.message} (${e.filename || 'inline'}:${e.lineno || '?'})`);
+});
+window.addEventListener('unhandledrejection', (e) => {
+  showConnectionError(`JS error (promise): ${e.reason && e.reason.message ? e.reason.message : e.reason}`);
+});
+
 async function startApp() {
-  let err;
-  while ((err = await sessionCheck())) {
-    showConnectionError(`Cannot reach the Conduit API: ${err}. Retrying…`);
-    await new Promise(r => setTimeout(r, 3000));
+  try {
+    let err;
+    while ((err = await sessionCheck())) {
+      showConnectionError(`Cannot reach the Conduit API: ${err}. Retrying…`);
+      await new Promise(r => setTimeout(r, 3000));
+    }
+    showConnectionError('');
+    if (!tabs.length) await openTab();
+    loadHosts();
+  } catch (e) {
+    showConnectionError(`Startup failed: ${e.message}`);
+    throw e;
   }
-  showConnectionError('');
-  if (!tabs.length) openTab();
-  loadHosts();
 }
 startApp();
 </script>
