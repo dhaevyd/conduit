@@ -57,6 +57,15 @@ for i in $(seq 1 "$MAX_SLOTS"); do
             proxy_set_header Upgrade \$http_upgrade;
             proxy_set_header Connection \"upgrade\";
             proxy_set_header Host \$host;
+            # Strip the browser's permessage-deflate offer before it reaches
+            # ttyd. Something between the public domain and this container
+            # (TLS-terminating ingress in front of us) mishandles compressed
+            # WebSocket frames: real browser connections negotiate deflate
+            # and then receive zero output, while every uncompressed test
+            # connection (direct to ttyd, and through this nginx on :80)
+            # works perfectly. Forcing plain frames sidesteps that layer
+            # entirely instead of chasing its config.
+            proxy_set_header Sec-WebSocket-Extensions \"\";
             proxy_read_timeout 3600;
             proxy_send_timeout 3600;
         }"
