@@ -2,7 +2,11 @@
 *.env.*
 node_modules/
 dist/
-webapp/conduit-static/
-webapp/conduit-home/conduit-home/
-config/hosts.yaml
 *.log
+
+# Host inventory, audit log and terminal home (keys, history) at any depth
+config/
+webapp/conduit-home/*
+!webapp/conduit-home/.bashrc
+!webapp/conduit-home/.zshrc
+!webapp/conduit-home/.bashrc.d/

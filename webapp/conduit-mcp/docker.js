@@ -1,22 +1,29 @@
 import { sshExec } from './ssh.js';
+import { shQuote, clampInt } from './util.js';
+
+function containerName(name) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) throw new Error(`Invalid container name: ${JSON.stringify(name)}`);
+  return shQuote(name);
+}
 
 export const dockerPs = (h) =>
   sshExec(h, 'docker ps --format "table {{.Names}}\\t{{.Image}}\\t{{.Status}}\\t{{.Ports}}"');
 
-export const dockerLogs = (h, container, lines = 50) =>
-  sshExec(h, `docker logs --tail ${parseInt(lines)} ${container} 2>&1`);
+export const dockerLogs = async (h, container, lines) =>
+  sshExec(h, `docker logs --tail ${clampInt(lines, 50, 1, 5000)} ${containerName(container)} 2>&1`);
 
-export const dockerExec = (h, container, command) =>
-  sshExec(h, `docker exec ${container} sh -c ${JSON.stringify(command)}`);
+// Single quotes, so $(...) is expanded inside the container, never on the host.
+export const dockerExec = async (h, container, command) =>
+  sshExec(h, `docker exec ${containerName(container)} sh -c ${shQuote(command)}`);
 
-export const dockerRestart = (h, container) =>
-  sshExec(h, `docker restart ${container}`);
+export const dockerRestart = async (h, container) =>
+  sshExec(h, `docker restart ${containerName(container)}`);
 
-export const dockerCompose = (h, path, action) => {
-  const allowed = ['up -d', 'down', 'pull', 'ps', 'logs'];
-  const act = action.trim();
-  if (!allowed.some(a => act === a || act.startsWith(a.split(' ')[0] + ' '))) {
-    return Promise.resolve({ stdout: '', stderr: `Action not allowed: ${act}`, exitCode: 1 });
+export const dockerCompose = async (h, path, action) => {
+  const [verb, ...rest] = action.trim().split(/\s+/);
+  if (!['up', 'down', 'pull', 'ps', 'logs'].includes(verb) || (verb === 'up' && !rest.includes('-d'))) {
+    throw new Error(`Action not allowed: ${action} (use up -d, down, pull, ps or logs)`);
   }
-  return sshExec(h, `cd ${JSON.stringify(path)} && docker compose ${act} 2>&1`);
+  // Every extra word is quoted, so it reaches compose as data.
+  return sshExec(h, `cd -- ${shQuote(path)} && docker compose ${[verb, ...rest.map(shQuote)].join(' ')} 2>&1`, 120000);
 };

@@ -1,16 +1,25 @@
-// Shared helpers used across the tool modules.
-
-// Single-quote shell escaping: wraps a value so a remote POSIX shell treats
-// it as one literal argument, with no variable/command/glob expansion.
-// Preferred over double-quoting (used elsewhere in this codebase) because
-// double quotes still let the *outer* shell expand `$(...)`, `` ` ``, and
-// `$VAR` before the value ever reaches its destination (e.g. a `docker exec`
-// payload) — single-quoting avoids that class of injection entirely.
+// Single-quote shell escaping: a remote POSIX shell treats the result as one
+// literal argument, with no variable/command/glob expansion.
 export function shQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
-// Joins already-quoted/plain shell tokens with spaces, skipping nullish ones.
-export function shJoin(parts) {
-  return parts.filter(p => p !== null && p !== undefined && p !== '').join(' ');
+// Quoting does not stop a value being read as an option, so refuse those.
+export function operand(value, what) {
+  const s = String(value);
+  if (!s || s.startsWith('-')) throw new Error(`Invalid ${what}: ${JSON.stringify(s)}`);
+  return shQuote(s);
+}
+
+export function signalName(signal = 'TERM') {
+  const s = String(signal).toUpperCase().replace(/^SIG/, '');
+  if (!/^(TERM|KILL|INT|HUP|QUIT|USR1|USR2|STOP|CONT|[1-9][0-9]?)$/.test(s)) {
+    throw new Error(`Invalid signal: ${JSON.stringify(String(signal))}`);
+  }
+  return s;
+}
+
+export function clampInt(value, fallback, min, max) {
+  const n = Math.trunc(Number(value));
+  return Number.isFinite(n) && value !== undefined && value !== null ? Math.max(min, Math.min(max, n)) : fallback;
 }

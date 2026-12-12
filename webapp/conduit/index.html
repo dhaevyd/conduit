@@ -8,10 +8,6 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Conduit</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%231a1b26'/><polyline points='6,22 13,15 6,8' fill='none' stroke='%237aa2f7' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/><line x1='16' y1='24' x2='26' y2='24' stroke='%237aa2f7' stroke-width='2.5' stroke-linecap='round'/></svg>" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5/css/xterm.css" />
   <style>
     /* ── Tokyo Night palette ── */
     :root {
@@ -449,6 +445,27 @@
       margin-top: 20px;
     }
 
+    /* ── Login and approvals ── */
+    #login-overlay, #approval-overlay {
+      display: none; position: fixed; inset: 0; z-index: 400;
+      align-items: center; justify-content: center; background: var(--bg2);
+    }
+    #approval-overlay { z-index: 250; background: rgba(0,0,0,0.6); }
+    #login-overlay.open, #approval-overlay.open { display: flex; }
+    #login-form, #approval-box {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 24px; width: 380px; max-width: calc(100vw - 32px);
+    }
+    #approval-box { width: 640px; max-height: 85vh; overflow-y: auto; }
+    #login-form h2, #approval-box h2 { font-size: 15px; margin-bottom: 16px; }
+    #login-error { color: var(--red); font-size: 12px; min-height: 18px; margin-bottom: 8px; }
+    .approval { border-top: 1px solid var(--border); padding: 12px 0; }
+    .approval pre {
+      font-family: 'JetBrains Mono', monospace; font-size: 12px; white-space: pre-wrap; word-break: break-all;
+      background: var(--bg); border-radius: 6px; padding: 10px; margin: 8px 0; max-height: 40vh; overflow: auto;
+    }
+    .approval div { display: flex; gap: 8px; justify-content: flex-end; }
+
     /* ── Mobile bottom nav (replaces sidebar on mobile) ── */
     #mobile-nav {
       display: none;
@@ -593,6 +610,7 @@
           <p>SSH servers available to Conduit and connected agents</p>
         </div>
         <div style="display:flex; gap:8px;">
+          <button class="btn-ghost" id="btn-logout">Log out</button>
           <button class="btn-primary" id="btn-add-host">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
               <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
@@ -649,16 +667,40 @@
       <div class="form-group">
         <label>Password <span style="color:var(--muted)">(optional, used if no key path)</span></label>
         <input id="host-password" type="password" placeholder="" autocomplete="new-password" />
-        <p id="host-password-hint" style="font-size:11px; color:var(--muted); margin-top:4px;">Stored unencrypted in the hosts file. Prefer a key.</p>
+        <p id="host-password-hint" style="font-size:11px; color:var(--muted); margin-top:4px;">Stored encrypted (needs CONDUIT_HOSTS_KEY). A key is still safer.</p>
         <label id="host-clear-pw-wrap" style="display:none; font-size:12px; color:var(--muted); margin-top:6px; align-items:center; gap:6px;">
           <input id="host-clear-pw" type="checkbox" /> Remove saved password
         </label>
       </div>
+      <label id="host-forget-key-wrap" style="display:none; font-size:12px; color:var(--muted); align-items:center; gap:6px;">
+        <input id="host-forget-key" type="checkbox" /> Forget host key (only if the server was rebuilt)
+      </label>
+      <p id="host-fingerprint" style="font-size:11px; color:var(--muted); margin-top:4px; word-break:break-all;"></p>
       <div class="modal-actions">
         <button type="button" class="btn-ghost" id="modal-cancel">Cancel</button>
         <button type="submit" class="btn-primary" id="modal-save">Save host</button>
       </div>
     </form>
+  </div>
+</div>
+
+<div id="login-overlay">
+  <form id="login-form">
+    <h2>Conduit</h2>
+    <div class="form-group">
+      <label for="login-secret">Dashboard key (DASHBOARD_SECRET)</label>
+      <input id="login-secret" type="password" autocomplete="current-password" required />
+    </div>
+    <p id="login-error" role="alert"></p>
+    <button type="submit" class="btn-primary">Log in</button>
+  </form>
+</div>
+
+<div id="approval-overlay">
+  <div id="approval-box">
+    <h2>Waiting for your approval</h2>
+    <div id="approval-list"></div>
+    <button type="button" class="btn-ghost" id="approval-later">Decide later</button>
   </div>
 </div>
 
@@ -712,9 +754,16 @@
 <!-- Runtime config written by entrypoint.sh (404 in dev → defaults below) -->
 <script src="/config.js"></script>
 <script type="module">
-import { Terminal } from 'https://cdn.jsdelivr.net/npm/@xterm/xterm@5/+esm';
-import { FitAddon }  from 'https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10/+esm';
-import { WebLinksAddon } from 'https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11/+esm';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon }  from '@xterm/addon-fit';
+import { WebLinksAddon } from '@xterm/addon-web-links';
+import '@xterm/xterm/css/xterm.css';
+import '@fontsource/inter/400.css';
+import '@fontsource/inter/500.css';
+import '@fontsource/inter/600.css';
+import '@fontsource/jetbrains-mono/400.css';
+import '@fontsource/jetbrains-mono/500.css';
+import '@fontsource/jetbrains-mono/600.css';
 
 // ── Config ──
 const MAX_SLOTS = Number(window.MAX_SLOTS) || 10;
@@ -795,14 +844,17 @@ function sshCommandFor(host) {
   const parts = ['ssh'];
   if (host.port && Number(host.port) !== 22) parts.push('-p', String(Number(host.port)));
   if (host.keyPath) parts.push('-i', shQuote(host.keyPath));
-  parts.push(`${host.user}@${host.host}`);
+  parts.push('--', shQuote(`${host.user}@${host.host}`));
   return parts.join(' ') + '\r';
 }
 
-function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
+function connectTtyd(slot, term, fit, host, autoPassword) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const base  = (MCP_API || location.origin).replace(/^https?/, proto);
-  const url   = `${base}/ttyd/${slot}/ws`;
+  // A host tab asks for a new tmux window, so the ssh command is never typed
+  // into whatever an earlier tab left running in this slot.
+  let initialCommand = host ? sshCommandFor(host) : null;
+  let fresh = Boolean(host);
 
   let ws;
   let dead = false;
@@ -810,7 +862,8 @@ function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
   let pw = autoPassword || null;  // held in memory only; cleared after one use
 
   function connect() {
-    ws = new WebSocket(url);
+    ws = new WebSocket(`${base}/ttyd/${slot}/ws${fresh ? '?arg=fresh' : ''}`, ['tty']); // ttyd stays silent without it
+    fresh = false; // reconnects rejoin the same window
     ws.binaryType = 'arraybuffer';
 
     // ttyd wire protocol (client -> server): the FIRST message is plain JSON
@@ -829,7 +882,12 @@ function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
       // Give the shell a beat to be ready for input before auto-typing the
       // SSH command, so "Open terminal" on a host actually connects to it
       // instead of landing on a blank local shell.
-      if (initialCommand) setTimeout(() => ws?.readyState === 1 && ws.send('0' + initialCommand), 300);
+      if (initialCommand) {
+        const command = initialCommand;
+        initialCommand = null; // once only, never again after a reconnect
+        setTimeout(() => ws?.readyState === 1 && ws.send('0' + command), 700);
+        setTimeout(() => { pw = null; }, 30000);
+      }
     };
 
     ws.onmessage = ({ data }) => {
@@ -846,9 +904,11 @@ function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
       if (cmd !== '0') return; // ignore SET_WINDOW_TITLE / SET_PREFERENCES
       term.write(bytes || text);
       if (pw) {
-        pwTail = (pwTail + text).slice(-200);
-        // Strip ANSI colour codes before matching "...password:" at the prompt.
-        if (/password[^\r\n]*:\s*$/i.test(pwTail.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''))) {
+        pwTail = (pwTail + text).slice(-600);
+        // Answer only this host's own OpenSSH prompt, not any "password:".
+        const plain = pwTail.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/[\r\n]/g, '');
+        const who = `${host.user}@${host.host}`;
+        if (plain.includes(`${who}'s password:`) || plain.includes(`(${who}) Password:`)) {
           ws.send('0' + pw + '\r');
           pw = null;
           pwTail = '';
@@ -858,13 +918,11 @@ function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
 
     ws.onclose = async () => {
       if (dead) return;
-      // A closed socket is often a lost login rather than a network blip.
-      // If the session is gone, stop retrying and ask for the key instead.
-      if (!(await sessionActive())) {
-        term.writeln('\r\n\x1b[33m[conduit] Conduit API is unreachable — retrying…\x1b[0m');
-      }
+      pw = null;
       term.writeln('\r\n\x1b[33m[conduit] disconnected — reconnecting…\x1b[0m');
-      setTimeout(connect, 2000);
+      // An expired login shows the login form and waits for it.
+      await ensureSession();
+      if (!dead) setTimeout(connect, 2000);
     };
 
     ws.onerror = () => ws.close();
@@ -929,7 +987,7 @@ async function openTab(host) {
   document.getElementById('terminal-area').appendChild(pane);
 
   const { term, fit } = makeTerm(pane);
-  const conn = connectTtyd(slot, term, fit, host ? sshCommandFor(host) : null, autoPassword);
+  const conn = connectTtyd(slot, term, fit, host, autoPassword);
 
   // tap terminal on mobile → focus (brings up keyboard)
   pane.addEventListener('touchend', () => term.focus(), { passive: true });
@@ -974,7 +1032,7 @@ function renderTabs() {
     const el = document.createElement('div');
     el.className  = 'tab' + (tab.id === activeTabId ? ' active' : '');
     el.dataset.id = tab.id;
-    el.innerHTML  = `<span>${tab.label}</span><button class="tab-close" title="Close">✕</button>`;
+    el.innerHTML  = `<span>${esc(tab.label)}</span><button class="tab-close" title="Close">✕</button>`;
     el.addEventListener('click', e => { if (!e.target.closest('.tab-close')) switchTab(tab.id); });
     el.querySelector('.tab-close').addEventListener('click', e => { e.stopPropagation(); closeTab(tab.id); });
     bar.insertBefore(el, addBtn);
@@ -997,20 +1055,111 @@ document.addEventListener('keydown', e => {
 // The API is same-origin; the web server authenticates requests, so the page needs no key.
 function authHeaders(extra = {}) { return extra; }
 
-// True when the browser holds a valid session cookie.
-// Returns '' when the API session is OK, otherwise a short reason to show the user.
+// Returns '' when logged in, 'login' when a login is needed, otherwise a reason.
 async function sessionCheck() {
   try {
     const r = await fetch(`${MCP_API}/api/session`, { credentials: 'same-origin' });
+    if (r.status === 401) return 'login';
     return r.ok ? '' : `HTTP ${r.status} from /api/session`;
   } catch (e) {
     return `network error (${e.message})`;
   }
 }
 
-async function sessionActive() {
-  return (await sessionCheck()) === '';
+let loginWaiters = [];
+function showLogin() {
+  const overlay = document.getElementById('login-overlay');
+  if (!overlay.classList.contains('open')) {
+    overlay.classList.add('open');
+    document.getElementById('login-secret').focus();
+  }
+  return new Promise(resolve => loginWaiters.push(resolve));
 }
+
+// Resolves once there is a valid session.
+async function ensureSession() {
+  let reason;
+  while ((reason = await sessionCheck())) {
+    if (reason === 'login') { showConnectionError(''); await showLogin(); continue; }
+    showConnectionError(`Cannot reach the Conduit API: ${reason}. Retrying…`);
+    await new Promise(r => setTimeout(r, 3000));
+  }
+  showConnectionError('');
+}
+
+document.getElementById('login-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const input = document.getElementById('login-secret');
+  const error = document.getElementById('login-error');
+  error.textContent = '';
+  try {
+    const r = await fetch(`${MCP_API}/api/login`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: input.value }),
+    });
+    if (!r.ok) { error.textContent = (await r.json().catch(() => ({}))).error || `HTTP ${r.status}`; return; }
+    input.value = '';
+    document.getElementById('login-overlay').classList.remove('open');
+    loginWaiters.splice(0).forEach(resolve => resolve());
+  } catch (err) { error.textContent = err.message; }
+});
+
+document.getElementById('btn-logout').addEventListener('click', async () => {
+  await fetch(`${MCP_API}/api/logout`, { method: 'POST' });
+  location.reload();
+});
+
+// ── Approvals (CONDUIT_APPROVAL=dashboard) ──
+const dismissed = new Set();
+async function pollApprovals() {
+  try {
+    const r = await fetch(`${MCP_API}/api/approvals`);
+    if (!r.ok) return;
+    const { enabled, requests } = await r.json();
+    if (!enabled) return clearInterval(approvalTimer);
+    renderApprovals(requests.filter(q => !dismissed.has(q.id)));
+  } catch { /* try again on the next tick */ }
+}
+let shownApprovals = '';
+function renderApprovals(requests) {
+  const overlay = document.getElementById('approval-overlay');
+  overlay.classList.toggle('open', requests.length > 0);
+  const key = requests.map(q => q.id).join();
+  if (key === shownApprovals) return; // keep scroll position while reading
+  shownApprovals = key;
+  const list = document.getElementById('approval-list');
+  list.replaceChildren(...requests.map(q => {
+    const item = document.createElement('section');
+    item.className = 'approval';
+    const title = document.createElement('strong');
+    title.textContent = q.tool;
+    const body = document.createElement('pre');
+    // Show every argument in full, with the host's name next to its id.
+    const host = hostsCache.find(h => h.id === q.args.host_id);
+    body.textContent = (host ? `host: ${host.label} (${host.user}@${host.host})\n` : '') +
+      Object.entries(q.args).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`).join('\n');
+    const actions = document.createElement('div');
+    for (const [label, cls, approve] of [['Deny', 'btn-danger', false], ['Approve', 'btn-primary', true]]) {
+      const b = document.createElement('button');
+      b.className = cls;
+      b.textContent = label;
+      b.addEventListener('click', async () => {
+        await fetch(`${MCP_API}/api/approvals/${q.id}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ approve }),
+        });
+        pollApprovals();
+      });
+      actions.appendChild(b);
+    }
+    item.append(title, body, actions);
+    return item;
+  }));
+  document.getElementById('approval-later').onclick = () => {
+    requests.forEach(q => dismissed.add(q.id));
+    overlay.classList.remove('open');
+  };
+}
+let approvalTimer;
 
 async function loadHosts() {
   try {
@@ -1045,7 +1194,7 @@ function renderHosts(hosts) {
       <div class="host-card-header">
         <div>
           <div class="host-label">${esc(h.label)}</div>
-          <div class="host-addr">${esc(h.user)}@${esc(h.host)}:${h.port}</div>
+          <div class="host-addr">${esc(h.user)}@${esc(h.host)}:${esc(h.port)}</div>
         </div>
         <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px;">
           <div class="host-badge">${h.keyPath ? '🔑 key' : h.hasPassword ? '🔒 pass' : '⚠ no auth'}</div>
@@ -1111,6 +1260,9 @@ function showHostForm(host) {
   document.getElementById('host-password').placeholder = host?.hasPassword ? 'Saved — leave blank to keep' : '';
   document.getElementById('host-clear-pw').checked = false;
   document.getElementById('host-clear-pw-wrap').style.display = host?.hasPassword ? 'flex' : 'none';
+  document.getElementById('host-forget-key').checked = false;
+  document.getElementById('host-forget-key-wrap').style.display = host?.hostKey ? 'flex' : 'none';
+  document.getElementById('host-fingerprint').textContent = host?.hostKey ? `Pinned ${host.hostKey}` : '';
   document.getElementById('modal-overlay').classList.add('open');
   document.getElementById('host-label').focus();
 }
@@ -1140,6 +1292,7 @@ document.getElementById('host-form').addEventListener('submit', async e => {
   const pw = document.getElementById('host-password').value;
   if (document.getElementById('host-clear-pw').checked) payload.password = '';
   else if (pw) payload.password = pw;
+  if (document.getElementById('host-forget-key').checked) payload.hostKey = '';
   try {
     const url = editingHostId ? `${MCP_API}/api/hosts/${editingHostId}` : `${MCP_API}/api/hosts`;
     const r = await fetch(url, { method: editingHostId ? 'PUT' : 'POST', headers: authHeaders({'Content-Type':'application/json'}), body: JSON.stringify(payload) });
@@ -1162,7 +1315,7 @@ async function deleteHost(id) {
   loadHosts();
 }
 
-const AUTH_ERR = 'Conduit rejected the server key. Check DASHBOARD_SECRET on the server.';
+const AUTH_ERR = 'Your login has expired. Reload the page to log in again.';
 
 // Connection status banner. The browser never holds the dashboard key: the web
 // server adds it to API requests, so there is nothing for the user to enter.
@@ -1363,14 +1516,11 @@ window.addEventListener('unhandledrejection', (e) => {
 
 async function startApp() {
   try {
-    let err;
-    while ((err = await sessionCheck())) {
-      showConnectionError(`Cannot reach the Conduit API: ${err}. Retrying…`);
-      await new Promise(r => setTimeout(r, 3000));
-    }
-    showConnectionError('');
+    await ensureSession();
+    await loadHosts();
     if (!tabs.length) await openTab();
-    loadHosts();
+    pollApprovals();
+    approvalTimer = setInterval(pollApprovals, 4000);
   } catch (e) {
     showConnectionError(`Startup failed: ${e.message}`);
     throw e;

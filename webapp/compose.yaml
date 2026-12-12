@@ -1,44 +1,28 @@
+# Same single image as the root Dockerfile: UI, terminals and API together.
+# From this directory:  docker compose up -d --build --remove-orphans
 services:
-
-  conduit-home:
-    image: conduit-home:latest
+  conduit:
+    build: ..
+    image: conduit:local
     restart: unless-stopped
     environment:
-      MAX_SLOTS: "${MAX_SLOTS:-10}"
-      # Used server-side by the web proxy to authenticate UI requests; the
-      # browser never receives it.
-      DASHBOARD_SECRET: "${DASHBOARD_SECRET}"
-      TTYD_BASE_PORT: "7680"
-      MCP_API_URL: ""
-      TZ: "${TZ:-Europe/Dublin}"
-    volumes:
-      - ./conduit-home:/root
-      - ./conduit-static:/var/www/conduit
-
-    ports:
-      - "${WEB_PORT:-3000}:80"
-    depends_on:
-      - conduit-mcp
-
-  conduit-mcp:
-    image: conduit-mcp:latest
-    restart: unless-stopped
-    environment:
-      PORT: "8932"
       MCP_SECRET: "${MCP_SECRET}"
+      # The key you type to log in to the web UI.
       DASHBOARD_SECRET: "${DASHBOARD_SECRET}"
-      # Encrypts saved host passwords at rest. Required before saving any
-      # host password. Keep it out of git; losing it makes stored passwords
-      # unrecoverable.
+      # Encrypts saved host passwords at rest. Required before saving any host
+      # password. Losing it makes stored passwords unrecoverable.
       CONDUIT_HOSTS_KEY: "${CONDUIT_HOSTS_KEY}"
       HOSTS_FILE: "/config/hosts.yaml"
       AUDIT_LOG_FILE: "/config/audit.log"
-      # Off by default: state-changing tools (write/delete/exec/restart/
-      # commit/push/...) require confirm:true per call. Set to "true" only
-      # for a fully trusted, already-gated calling agent/connector.
+      # "dashboard" = a human approves each state-changing call in the web UI.
+      CONDUIT_APPROVAL: "${CONDUIT_APPROVAL:-}"
       CONDUIT_AUTO_APPROVE: "${CONDUIT_AUTO_APPROVE:-false}"
+      MAX_SLOTS: "${MAX_SLOTS:-10}"
       TZ: "${TZ:-Europe/Dublin}"
     volumes:
       - ./config:/config
+      # Terminal home: dotfiles, SSH keys, known_hosts.
+      - ./conduit-home:/root
     ports:
+      - "${WEB_PORT:-3000}:80"
       - "${MCP_PORT:-8932}:8932"

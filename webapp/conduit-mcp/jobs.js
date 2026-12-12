@@ -1,49 +1,51 @@
 import { randomUUID } from 'node:crypto';
 import { sshExec } from './ssh.js';
-import { shQuote } from './util.js';
+import { shQuote, signalName, clampInt } from './util.js';
 
-// In-memory registry of background jobs this server knows about. Jobs run
-// detached on the remote host (nohup + /dev/null stdin, output redirected to
-// a log file) so they survive the short-lived SSH connection each tool call
-// makes — this registry just remembers where to look them up again.
+// Jobs run detached on the remote host; this registry only remembers where to
+// find them again.
 const jobs = new Map();
 
 export async function startBackgroundJob(h, command, { cwd } = {}) {
   const id = randomUUID();
   const logPath = `/tmp/conduit-job-${id}.log`;
-  const cdPrefix = cwd ? `cd ${shQuote(cwd)} && ` : '';
-  // `< /dev/null` detaches stdin so the job doesn't hang waiting on the
-  // closing SSH channel; nohup + disown so a SIGHUP from the channel
-  // closing doesn't take the job down with it.
-  const cmd = `${cdPrefix}nohup sh -c ${shQuote(command)} > ${shQuote(logPath)} 2>&1 < /dev/null & disown; echo $!`;
-  const r = await sshExec(h, cmd, 15000);
+  // cd runs on its own, so only the job itself is backgrounded and nothing
+  // holds the SSH channel open. setsid gives the job its own process group.
+  const cd = cwd ? `cd -- ${shQuote(cwd)} || exit 1\n` : '';
+  const cmd = `${cd}umask_was=$(umask); umask 077; : > ${logPath}; umask "$umask_was"
+if command -v setsid >/dev/null 2>&1; then S=setsid; else S=; fi
+nohup $S sh -c ${shQuote(command)} > ${logPath} 2>&1 < /dev/null &
+echo $!`;
+  const r = await sshExec(h, `sh -c ${shQuote(cmd)}`, 15000);
   const pid = parseInt(r.stdout.trim(), 10);
   if (!pid) throw new Error(`Failed to start background job: ${r.stderr || r.stdout || 'no PID returned'}`);
   jobs.set(id, { id, hostId: h.id, pid, logPath, command, cwd, startedAt: new Date().toISOString() });
   return { id, pid, logPath };
 }
 
-function getJob(id) {
+function getJob(h, id) {
   const job = jobs.get(id);
   if (!job) throw new Error(`Job ${id} not found`);
+  if (job.hostId !== h.id) throw new Error(`Job ${id} belongs to a different host`);
   return job;
 }
 
 export async function jobStatus(h, id) {
-  const job = getJob(id);
+  const job = getJob(h, id);
   const r = await sshExec(h, `kill -0 ${job.pid} 2>/dev/null && echo running || echo stopped`);
   return { ...job, state: r.stdout.trim() === 'running' ? 'running' : 'stopped' };
 }
 
-export async function jobOutput(h, id, lines = 200) {
-  const job = getJob(id);
-  const n = Math.max(1, Math.min(5000, parseInt(lines, 10) || 200));
-  return sshExec(h, `tail -n ${n} -- ${shQuote(job.logPath)} 2>&1`);
+export async function jobOutput(h, id, lines) {
+  const job = getJob(h, id);
+  return sshExec(h, `tail -n ${clampInt(lines, 200, 1, 5000)} -- ${shQuote(job.logPath)} 2>&1`);
 }
 
-export async function stopJob(h, id, signal = 'TERM') {
-  const job = getJob(id);
-  return sshExec(h, `kill -${signal} ${job.pid}`);
+// Signal the whole process group, so the job's children stop too.
+export async function stopJob(h, id, signal) {
+  const job = getJob(h, id);
+  const sig = signalName(signal);
+  return sshExec(h, `kill -s ${sig} -- -${job.pid} 2>/dev/null || kill -s ${sig} ${job.pid}`);
 }
 
 export function listJobs() {

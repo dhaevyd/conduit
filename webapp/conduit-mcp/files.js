@@ -1,52 +1,45 @@
 import { randomUUID } from 'node:crypto';
-import { sshExec, sftpRead, sftpWrite, sftpAppend } from './ssh.js';
-import { shQuote } from './util.js';
+import { sshExec, sftpRead, sftpReadLines, sftpWrite, sftpAppend } from './ssh.js';
+import { shQuote, clampInt } from './util.js';
 
-// ── edit_file: exact find/replace against the current file content ─────────
-// Mirrors the "old_string/new_string must be unique unless replace_all" rule
-// used by this codebase's own editing tools — the safest default for an
-// agent editing code it can't visually diff on a terminal.
-export async function editFile(h, path, find, replace, replaceAll = false) {
-  const buf = await sftpRead(h, path);
-  const text = buf.toString('utf8');
-  const count = text.split(find).length - 1;
-  if (count === 0) throw new Error(`"find" text not found in ${path}`);
+// Exact find/replace; "find" must be unique unless replaceAll.
+export function applyEdit(text, find, replace, replaceAll = false) {
+  if (!find) throw new Error('"find" must not be empty');
+  const parts = text.split(find);
+  const count = parts.length - 1;
+  if (count === 0) throw new Error('"find" text not found');
   if (count > 1 && !replaceAll) {
-    throw new Error(`"find" text occurs ${count} times in ${path}; pass replace_all:true or make "find" more specific`);
+    throw new Error(`"find" text occurs ${count} times; pass replace_all:true or make "find" more specific`);
   }
-  const next = replaceAll ? text.split(find).join(replace) : text.replace(find, replace);
-  await sftpWrite(h, path, next);
-  return { replacements: replaceAll ? count : 1 };
+  // join(), never String.replace(): that would expand $$, $& and friends.
+  return { text: parts.join(replace), replacements: count };
 }
 
-// ── append_file ──────────────────────────────────────────────────────────
+export async function editFile(h, path, find, replace, replaceAll = false) {
+  const buf = await sftpRead(h, path);
+  let original;
+  try { original = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf); }
+  catch { throw new Error(`${path} is not valid UTF-8; editing it would corrupt it`); }
+  const { text, replacements } = applyEdit(original, find, replace, replaceAll);
+  await sftpWrite(h, path, text);
+  return { replacements };
+}
+
 export async function appendFile(h, path, content) {
   await sftpAppend(h, path, content);
 }
 
-// ── patch_file: apply a unified diff with the `patch` utility ──────────────
 export async function patchFile(h, cwd, patch, strip = 1) {
   const tmp = `/tmp/conduit-${randomUUID()}.patch`;
   await sftpWrite(h, tmp, patch.endsWith('\n') ? patch : patch + '\n');
-  const cmd = `cd ${shQuote(cwd)} && patch -p${parseInt(strip, 10) || 0} < ${shQuote(tmp)}; rc=$?; rm -f ${shQuote(tmp)}; exit $rc`;
+  const cmd = `cd -- ${shQuote(cwd)} && patch -p${clampInt(strip, 1, 0, 32)} < ${shQuote(tmp)}; rc=$?; rm -f ${shQuote(tmp)}; exit $rc`;
   return sshExec(h, cmd);
 }
 
-// ── read_file_range: line-ranged read so big files aren't dumped whole ────
-export async function readFileRange(h, path, startLine = 1, endLine) {
-  const buf = await sftpRead(h, path);
-  const lines = buf.toString('utf8').split('\n');
-  const start = Math.max(1, parseInt(startLine, 10) || 1);
-  const end = endLine ? Math.min(lines.length, parseInt(endLine, 10)) : lines.length;
-  return {
-    text: lines.slice(start - 1, end).join('\n'),
-    totalLines: lines.length,
-    startLine: start,
-    endLine: end,
-  };
-}
+export const readFileRange = (h, path, startLine, endLine) =>
+  sftpReadLines(h, path, clampInt(startLine, 1, 1, Number.MAX_SAFE_INTEGER),
+    endLine ? clampInt(endLine, 1, 1, Number.MAX_SAFE_INTEGER) : Infinity);
 
-// ── basic path operations (shell out; paths are single-quoted) ────────────
 export const makeDirectory = (h, path, recursive = true) =>
   sshExec(h, `mkdir ${recursive ? '-p' : ''} -- ${shQuote(path)}`);
 

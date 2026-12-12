@@ -7,20 +7,14 @@ an MCP agent (and, separately, a human via a browser terminal) can manage them.
 
 - **`webapp/conduit-mcp`** — Node HTTP server exposing:
   - an MCP endpoint at `/mcp/<MCP_SECRET>` with tools for SSH command/script
-    execution, file editing (find/replace, append, unified-diff patch,
-    line-range reads), file ops (mkdir, move, copy, exists, remove), content
-    and name search (grep/find), git (status, diff, add, commit, branch,
-    pull, push), systemd service control, Docker and Docker Compose, Kubernetes
-    (`kubectl get/describe/logs/rollout restart`), background jobs, a
-    persistent interactive shell session, and SSH port tunnels — across any
-    host in the inventory.
-  - a REST API at `/api/hosts` for listing/adding/editing/removing hosts,
-    backed by `config/hosts.yaml`.
-- **`webapp/conduit-home`** — container serving a browser-based terminal
-  (ttyd/tmux) for interactive shell access.
-- **`webapp/conduit`** — Termius-style web dashboard (host list + tabbed
-  terminal) served as static assets.
-- **`webapp/compose.yaml`** — Docker Compose file wiring the above together.
+    execution, file editing and file ops, search, git, systemd, Docker and
+    Compose, Kubernetes, background jobs, persistent shells and SSH tunnels,
+    across any host in the inventory.
+  - a REST API for the web UI (login, hosts, approvals).
+- **`webapp/conduit`** — web dashboard (host list + tabbed terminals).
+- **`Dockerfile`** + **`deploy/`** — one image running the UI, ttyd/tmux
+  terminals and the API.
+- **`webapp/compose.yaml`** — runs that image with persistent volumes.
 
 ## Tool list (MCP)
 
@@ -37,44 +31,49 @@ an MCP agent (and, separately, a human via a browser terminal) can manage them.
 | Tunnels | `list_tunnels` | `open_tunnel`, `close_tunnel` |
 | Audit | `get_audit_log` | — |
 
-### Confirm-before-acting
+### Approving state changes
 
-Every mutating tool call without `confirm: true` returns a one-line
-description of what it *would* do and does not execute. Re-calling the same
-tool with `confirm: true` runs it for real. This is enforced server-side in
-`approval.js`, independent of whatever approval UI the calling MCP client
-has — a second, cheap backstop.
+| Mode | How to enable | Who approves |
+|---|---|---|
+| Confirm flag (default) | — | Nobody, necessarily: the call must carry `confirm: true`, which an agent can send itself. Rely on your MCP client's prompts: every tool carries `readOnlyHint` / `destructiveHint` annotations. |
+| Dashboard | `CONDUIT_APPROVAL=dashboard` | You, in the web UI. Each exact call (tool + arguments) is approved once, and the agent then repeats it. Requests expire after 10 minutes. |
+| None | `CONDUIT_AUTO_APPROVE=true` | Nobody. |
 
-Set `CONDUIT_AUTO_APPROVE=true` to drop this requirement entirely (e.g. for
-a single trusted automated pipeline that already gates its own actions
-upstream, or if your MCP client's own "always allow" setting is already
-doing this job and you don't want it twice). Default is `false`.
+Dashboard mode needs the web UI open to see requests. It does not protect you
+from an agent that can run commands on the Conduit server itself or that knows
+`DASHBOARD_SECRET`.
 
-Every tool call — read-only and mutating alike — is written to
-`AUDIT_LOG_FILE` (default `./config/audit.log`) as one JSON line: timestamp,
-tool name, a few identifying args (host/path/service/etc.), and whether it
-succeeded. File contents, scripts, patches, and commit messages are
-deliberately never logged. Read recent entries with the `get_audit_log` tool.
+Read-only tools never ask. They can still read any file the SSH user can read.
+
+Every call is written to `AUDIT_LOG_FILE` as one JSON line: time, tool, target,
+exit code, and whether it ran, failed or was held for approval. Commands and
+scripts are logged (first 2000 characters); set `CONDUIT_AUDIT_COMMANDS=false`
+if yours may contain secrets. File contents and patches are never logged.
 
 ## Configuration
 
 Set these in your environment (or an `.env` file next to `compose.yaml`)
 before starting the stack:
 
-| Variable           | Required | Purpose                                                        |
-|--------------------|----------|------------------------------------------------------------------|
-| `MCP_SECRET`        | yes      | Path segment gating the MCP endpoint (`/mcp/<MCP_SECRET>`). Min 16 chars. |
-| `DASHBOARD_SECRET`  | yes      | Secret gating the `/api/hosts` REST API. The web container (`conduit-home`) adds it to proxied API and terminal-auth requests on the server, so the browser never sees it and the UI needs no key prompt. Anyone who can reach the web UI gets the API, so keep the site behind SSO or another login. Min 16 chars, and **must be different from `MCP_SECRET`** — the two endpoints are kept on separate credentials on purpose. |
-| `CONDUIT_HOSTS_KEY` | yes if using passwords | Encrypts saved host passwords at rest (AES-256-GCM). Required before saving any host password. Generate with `openssl rand -base64 32`. Losing it makes stored passwords unrecoverable; existing plaintext passwords still read and are encrypted on the next save. |
-| `CONDUIT_ALLOWED_HOSTS` | no   | Comma-separated hostnames the Vite dev server accepts (e.g. `dash.example.com,.example.com`). Dev only; `localhost` is always allowed. |
-| `MCP_UPSTREAM`      | no       | Where `conduit-home` proxies `/api` (default `http://conduit-mcp:8932`). Set it only if the API runs somewhere other than the compose service. |
-| `HOSTS_FILE`        | no       | Path to the YAML file storing host inventory (default `./config/hosts.yaml`). |
-| `WEB_PORT`          | no       | Host port for the terminal UI (default `3000`). |
-| `MCP_PORT`          | no       | Host port for the MCP/REST server (default `8932`). |
-| `MAX_SLOTS`         | no       | Max concurrent terminal sessions in `conduit-home`. |
-| `AUDIT_LOG_FILE`    | no       | Path to the tool-call audit log (default `./config/audit.log`). |
-| `CONDUIT_AUTO_APPROVE` | no    | `true` to skip the `confirm:true` requirement on mutating tools (default `false` — confirmation required). |
-| `TZ`                | no       | Timezone for both containers (default `Europe/Dublin`). |
+| Variable | Required | Purpose |
+|---|---|---|
+| `MCP_SECRET` | yes | Path segment gating the MCP endpoint. Min 16 chars. |
+| `DASHBOARD_SECRET` | yes | Key you log in to the web UI with; also accepted by the REST API as `Authorization: Bearer`. Min 16 chars, different from `MCP_SECRET`. |
+| `CONDUIT_HOSTS_KEY` | for passwords | Encrypts saved host passwords (AES-256-GCM). Generate with `openssl rand -base64 32`. Losing it makes them unrecoverable. |
+| `CONDUIT_APPROVAL` | no | `dashboard` for human approval (see above). |
+| `CONDUIT_AUTO_APPROVE` | no | `true` removes the gate. |
+| `CONDUIT_AUDIT_COMMANDS` | no | `false` keeps commands and scripts out of the audit log. |
+| `CONDUIT_ALLOWED_ORIGINS` | no | Extra browser origins, comma-separated. Only needed if your reverse proxy rewrites `Host`. |
+| `CONDUIT_TUNNEL_BIND` | no | Address tunnels listen on inside the Conduit server (default `127.0.0.1`). |
+| `CONDUIT_MAX_FILE_BYTES` | no | Largest file or line range read (default 10 MiB). |
+| `CONDUIT_MAX_OUTPUT_BYTES` | no | Command output kept per stream (default 1 MiB). |
+| `CONDUIT_MAX_BODY_BYTES` | no | Largest MCP request (default 16 MiB). |
+| `HOSTS_FILE` | no | Host inventory path (default `./config/hosts.yaml`). |
+| `AUDIT_LOG_FILE` | no | Audit log path (default `./config/audit.log`). |
+| `WEB_PORT` / `MCP_PORT` | no | Published ports (defaults `3000` / `8932`). |
+| `MAX_SLOTS` | no | Terminal slots (default 10). |
+| `TZ` | no | Time zone. |
+| `CONDUIT_ALLOWED_HOSTS` | no | Vite dev server only. |
 
 Generate strong, independent secrets, e.g.:
 
@@ -87,51 +86,38 @@ openssl rand -hex 32   # DASHBOARD_SECRET
 
 ```sh
 cd webapp
-docker compose up -d
+docker compose up -d --build --remove-orphans
 ```
 
-- MCP clients connect to `http://<host>:${MCP_PORT:-8932}/mcp/<MCP_SECRET>`.
-- The host inventory API lives at `http://<host>:${MCP_PORT:-8932}/api/hosts`
-  and requires the dashboard secret on every request, either as
-  `Authorization: Bearer <DASHBOARD_SECRET>` or `X-Conduit-Secret: <DASHBOARD_SECRET>`.
-- The browser terminal is served at `http://<host>:${WEB_PORT:-3000}`.
+- Web UI: `http://<host>:${WEB_PORT:-3000}`, log in with `DASHBOARD_SECRET`.
+- MCP: `http://<host>:${MCP_PORT:-8932}/mcp/<MCP_SECRET>`.
+- Put TLS in front of both if they leave a network you trust. The MCP secret is
+  part of the URL, so keep it out of proxy access logs.
+
+Tests: `cd webapp/conduit-mcp && npm ci && npm test` (Linux; needs `bash`,
+`git` and `script`).
 
 ## Host inventory
 
-Hosts are stored in `config/hosts.yaml` (gitignored), one entry per SSH
-target: `id`, `label`, `host`, `port`, `user`, and either `password` or
-`keyPath`. This file is **not encrypted at rest** — keep its volume access
-restricted to trusted operators, and prefer key-based auth over passwords
-where you can.
+Hosts live in `config/hosts.yaml` (gitignored): `id`, `label`, `host`, `port`,
+`user`, then `password` or `keyPath`, and `hostKey` once pinned. Passwords are
+encrypted; the rest is plain text. If the file cannot be parsed, Conduit reports
+an error and leaves it alone.
+
+SSH host keys are trusted on first use and pinned. A different key is refused
+before any credential is sent. After rebuilding a server, edit the host and tick
+"Forget host key".
 
 ## Security notes
 
-- Both the MCP and dashboard secrets are compared with a timing-safe
-  comparison (`crypto.timingSafeEqual`), not `===`, to avoid leaking
-  correctness via response timing.
-- `MCP_SECRET` and `DASHBOARD_SECRET` are intentionally separate: a leak of
-  one does not expose the other surface. Treat both as credentials with the
-  same sensitivity as the SSH passwords/keys they guard access to.
-- `run_command` / `run_script` / `docker_exec` / `shell_run`, and to a lesser
-  extent the git/service/k8s/job tools, give an agent an unrestricted shell
-  on every inventoried host. There is no per-host allowlist or command
-  filtering — the entire access boundary is the MCP secret, the per-tool
-  confirm gate, and your network perimeter. Run this only on networks you
-  control, and don't expose `MCP_PORT` to the public internet without a
-  reverse proxy and additional access control in front of it.
-- All shell arguments built by these tools (paths, branch names, service
-  names, etc.) are single-quote shell-escaped (see `util.js`'s `shQuote`)
-  rather than interpolated raw or double-quoted, specifically to block
-  `$(...)`/backtick/variable-expansion injection from an argument value.
-  Free-form fields that are *meant* to be a shell command or script
-  (`run_command`, `run_script`, `shell_run`, `docker_exec`'s `command`) are
-  passed through as-is by design — that's the tool's job — so the real
-  control there is the confirm gate and host access, not quoting.
-- `patch_file` and `git_commit` write their payload (the diff / the commit
-  message) to a remote temp file via SFTP and reference it with `shQuote`,
-  rather than interpolating potentially large/multi-line content into a
-  shell command line.
-- Background jobs and persistent shell sessions are tracked in this
-  server's memory only; they don't survive a restart of `conduit-mcp` (the
-  remote process/job itself does, since it's detached — only Conduit's
-  record of it is lost).
+- An agent with the MCP secret has a shell on every host in the inventory. There
+  is no per-host allowlist or command filter.
+- Anyone logged in to the web UI is a full administrator: the terminal runs as
+  root in the container and can read the hosts file and server process memory.
+- The web UI and API refuse cross-origin browser requests, sessions use
+  `HttpOnly; SameSite=Strict` cookies, and ttyd listens on loopback only.
+- Values placed in shell commands are single-quoted, and values that could be
+  read as options are refused. `run_command`, `run_script`, `shell_run`,
+  `start_background_job` and `docker_exec`'s `command` run what you send.
+- Jobs, shells, tunnels, sessions and pending approvals are held in memory and
+  are lost on restart (detached jobs keep running on the host).

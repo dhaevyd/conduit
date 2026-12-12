@@ -2,17 +2,16 @@ import { randomUUID } from 'node:crypto';
 
 const tunnels = new Map();
 
-export function registerTunnel({ hostId, remotePort, localPort, conn, stream }) {
+export function registerTunnel({ hostId, remotePort, localPort, close }) {
   const id = randomUUID();
-  tunnels.set(id, { id, hostId, remotePort, localPort, conn, stream });
+  tunnels.set(id, { id, hostId, remotePort, localPort, close });
   return id;
 }
 
 export function closeTunnel(id) {
   const t = tunnels.get(id);
   if (!t) throw new Error(`Tunnel ${id} not found`);
-  t.stream?.end();
-  t.conn?.end();
+  t.close();
   tunnels.delete(id);
 }
 

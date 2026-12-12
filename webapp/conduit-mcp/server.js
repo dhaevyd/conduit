@@ -17,8 +17,9 @@ import { serviceStatus, serviceAction } from './services.js';
 import { k8sGet, k8sDescribe, k8sLogs, k8sRolloutRestart } from './k8s.js';
 import { startBackgroundJob, jobStatus, jobOutput, stopJob, listJobs } from './jobs.js';
 import { shellOpen, shellRun, shellClose, listShells } from './shell.js';
-import { audited, readAuditLog, auditLog } from './audit.js';
-import { mutating, readOnly, AUTO_APPROVE } from './approval.js';
+import { audited, readAuditLog, auditLog, noteExit } from './audit.js';
+import { mutating, readOnly, gate, listApprovals, decideApproval, AUTO_APPROVE, DASHBOARD_APPROVAL } from './approval.js';
+import { shQuote, operand, signalName, clampInt } from './util.js';
 import { pingHost } from './ping.js';
 
 const PORT   = Number(process.env.PORT || 8932);
@@ -68,7 +69,7 @@ function parseCookies(req) {
   const out = {};
   for (const part of (req.headers.cookie || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
   }
   return out;
 }
@@ -86,15 +87,39 @@ function sessionCookie(req, token, maxAgeSec) {
   return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${secure}`;
 }
 
-// Simple login throttle: at most 10 attempts per IP per minute.
+// Login throttle: at most 10 attempts per client per minute.
 const loginAttempts = new Map(); // ip -> { count, windowStart }
 function loginAllowed(ip) {
   const now = Date.now();
-  const rec = loginAttempts.get(ip);
-  if (!rec || now - rec.windowStart > 60_000) { loginAttempts.set(ip, { count: 1, windowStart: now }); return true; }
+  for (const [k, v] of loginAttempts) if (now - v.windowStart > 60_000) loginAttempts.delete(k);
+  const rec = loginAttempts.get(ip) || { count: 0, windowStart: now };
   rec.count += 1;
+  loginAttempts.set(ip, rec);
   return rec.count <= 10;
 }
+
+// Browsers send Origin on cross-site requests and WebSocket upgrades. Only our
+// own pages (or an explicitly listed origin) may use a session.
+const ALLOWED_ORIGINS = new Set((process.env.CONDUIT_ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean));
+function originAllowed(req) {
+  const origin = req.headers.origin;
+  if (!origin || ALLOWED_ORIGINS.has(origin)) return true;
+  try { return new URL(origin).host === req.headers.host; } catch { return false; }
+}
+
+async function readBody(req, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw Object.assign(new Error('Request body too large'), { status: 413 });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+const MAX_MCP_BODY = clampInt(process.env.CONDUIT_MAX_BODY_BYTES, 16 * 1024 * 1024, 1024, 256 * 1024 * 1024);
+const MAX_API_BODY = 64 * 1024;
 
 function isAuthorized(req) {
   if (sessionValid(req)) return true;
@@ -111,8 +136,11 @@ function getHost(id) {
   return host;
 }
 
-function fmtExec({ stdout, stderr, exitCode, error }) {
-  if (error === 'timeout') return 'ERROR: command timed out';
+function fmtExec({ stdout, stderr, exitCode, error, sent }) {
+  if (error === 'timeout') {
+    const state = sent ? 'it was sent to the host and may still be running there' : 'it was never sent';
+    return `ERROR: command timed out; ${state}\n${stdout}${stderr ? `\nSTDERR:\n${stderr}` : ''}`.trim();
+  }
   let out = '';
   if (stdout) out += stdout;
   if (stderr) out += stderr ? `\nSTDERR:\n${stderr}` : '';
@@ -120,15 +148,23 @@ function fmtExec({ stdout, stderr, exitCode, error }) {
   return out.trim();
 }
 
-// Picks a few identifying (never sensitive) fields out of a tool's args for
-// the audit log line, so the log stays small and never holds file contents,
-// scripts, patches, commands, or secrets.
+const execText = (r) => noteExit(text(fmtExec(r)), r.exitCode);
+
+// Picks the identifying fields out of a tool's args for the audit log line.
+// File contents and patches are never logged.
 function summarize(args) {
   const keys = ['host_id', 'path', 'remote_path', 'cwd', 'container', 'service',
                 'pid', 'tunnel_id', 'id', 'job_id', 'session_id', 'resource',
-                'name', 'action', 'branch', 'remote'];
+                'name', 'action', 'branch', 'remote', 'pid', 'signal', 'from', 'to', 'container', 'resource'];
   const out = {};
   for (const k of keys) if (args && args[k] !== undefined) out[k] = args[k];
+  // What was executed is the point of an audit trail. Turn off with
+  // CONDUIT_AUDIT_COMMANDS=false if commands may carry secrets.
+  if (process.env.CONDUIT_AUDIT_COMMANDS !== 'false') {
+    for (const k of ['command', 'script']) {
+      if (args?.[k] !== undefined) out[k] = String(args[k]).slice(0, 2000);
+    }
+  }
   return out;
 }
 
@@ -136,7 +172,7 @@ function summarize(args) {
 // the confirm-before-acting gate from approval.js. `def` is the output of
 // approval.js's `readOnly(schema, handler)` or `mutating(schema, describe, handler)`.
 function regTool(server, name, description, def) {
-  server.tool(name, description, def.schema, audited(name, summarize, def.handler));
+  server.tool(name, description, def.schema, def.annotations, audited(name, summarize, def.handler));
 }
 
 // ── MCP server ────────────────────────────────────────────────────────────────
@@ -144,14 +180,14 @@ function regTool(server, name, description, def) {
 // of agents can connect without session bookkeeping. The secret lives in the
 // endpoint path, not in the transport.
 function makeServer() {
-  const server = new McpServer({ name: 'conduit', version: '1.1.0' });
+  const server = new McpServer({ name: 'conduit', version: '1.2.0' });
 
   // ── inventory / info (read-only) ──────────────────────────────────────────
   regTool(server, 'list_servers', 'List all SSH hosts in the Conduit inventory', readOnly(
     {}, async () => {
       const hosts = loadHosts();
       if (!hosts.length) return text('No hosts configured. Add hosts via the Conduit web UI.');
-      const rows = hosts.map(h => `${h.id}  ${h.label.padEnd(20)}  ${h.user}@${h.host}:${h.port}`);
+      const rows = hosts.map(h => `${h.id}  ${String(h.label ?? '').padEnd(20)}  ${h.user}@${h.host}:${h.port}`);
       return text(['ID                                    Label                 Address', ...rows].join('\n'));
     }
   ));
@@ -161,7 +197,7 @@ function makeServer() {
     async ({ host_id }) => {
       try {
         const r = await sshExec(getHost(host_id), 'uname -a; uptime; nproc; free -h; df -h /');
-        return text(fmtExec(r));
+        return execText(r);
       } catch (e) { return err(e.message); }
     }
   ));
@@ -171,30 +207,31 @@ function makeServer() {
     async ({ host_id }) => {
       try {
         const r = await sshExec(getHost(host_id), 'ps aux --sort=-%cpu | head -21');
-        return text(fmtExec(r));
+        return execText(r);
       } catch (e) { return err(e.message); }
     }
   ));
 
   regTool(server, 'get_logs', 'Get logs from a systemd service or a log file path', readOnly(
     { host_id: z.string(), service: z.string().optional(), path: z.string().optional(), lines: z.number().optional() },
-    async ({ host_id, service, path, lines = 100 }) => {
+    async ({ host_id, service, path, lines }) => {
       try {
+        const n = clampInt(lines, 100, 1, 5000);
         let cmd;
-        if (service) cmd = `journalctl -u ${service} -n ${lines} --no-pager 2>&1`;
-        else if (path) cmd = `tail -n ${lines} ${path} 2>&1`;
+        if (service) cmd = `journalctl -u ${operand(service, 'service')} -n ${n} --no-pager 2>&1`;
+        else if (path) cmd = `tail -n ${n} -- ${shQuote(path)} 2>&1`;
         else return err('Provide either service or path');
-        return text(fmtExec(await sshExec(getHost(host_id), cmd)));
+        return execText(await sshExec(getHost(host_id), cmd));
       } catch (e) { return err(e.message); }
     }
   ));
 
   regTool(server, 'check_port', 'Check if a port is open/listening on a remote host', readOnly(
-    { host_id: z.string(), port: z.number() },
+    { host_id: z.string(), port: z.number().int().min(1).max(65535) },
     async ({ host_id, port }) => {
       try {
         const r = await sshExec(getHost(host_id), `ss -tlnp | grep :${port} || echo "Port ${port}: not listening"`);
-        return text(fmtExec(r));
+        return execText(r);
       } catch (e) { return err(e.message); }
     }
   ));
@@ -213,7 +250,7 @@ function makeServer() {
     { host_id: z.string(), command: z.string(), timeout_ms: z.number().optional() },
     ({ host_id, command }) => `run \`${command}\` on host ${host_id}`,
     async ({ host_id, command, timeout_ms }) => {
-      try { return text(fmtExec(await sshExec(getHost(host_id), command, timeout_ms))); }
+      try { return execText(await sshExec(getHost(host_id), command, timeout_ms)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -222,18 +259,18 @@ function makeServer() {
     { host_id: z.string(), script: z.string(), timeout_ms: z.number().optional() },
     ({ host_id }) => `run a multi-line script on host ${host_id}`,
     async ({ host_id, script, timeout_ms }) => {
-      try { return text(fmtExec(await sshScript(getHost(host_id), script, timeout_ms))); }
+      try { return execText(await sshScript(getHost(host_id), script, timeout_ms)); }
       catch (e) { return err(e.message); }
     }
   ));
 
   regTool(server, 'kill_process', 'Send a signal to a process on a remote host', mutating(
-    { host_id: z.string(), pid: z.number(), signal: z.string().optional() },
+    { host_id: z.string(), pid: z.number().int().positive(), signal: z.string().optional() },
     ({ host_id, pid, signal = 'TERM' }) => `send SIG${signal} to pid ${pid} on host ${host_id}`,
     async ({ host_id, pid, signal = 'TERM' }) => {
       try {
-        const r = await sshExec(getHost(host_id), `kill -${signal} ${pid}`);
-        return text(fmtExec(r));
+        const r = await sshExec(getHost(host_id), `kill -s ${signalName(signal)} ${pid}`);
+        return execText(r);
       } catch (e) { return err(e.message); }
     }
   ));
@@ -296,7 +333,7 @@ function makeServer() {
     async ({ host_id, pattern, path, recursive, ignore_case, max_results }) => {
       try {
         const r = await grepFiles(getHost(host_id), pattern, path, { recursive, ignoreCase: ignore_case, maxResults: max_results });
-        return text(fmtExec(r));
+        return execText(r);
       } catch (e) { return err(e.message); }
     }
   ));
@@ -306,7 +343,7 @@ function makeServer() {
     async ({ host_id, path, name_pattern, max_results }) => {
       try {
         const r = await findFiles(getHost(host_id), path, name_pattern, { maxResults: max_results });
-        return text(fmtExec(r));
+        return execText(r);
       } catch (e) { return err(e.message); }
     }
   ));
@@ -345,7 +382,7 @@ function makeServer() {
     { host_id: z.string(), cwd: z.string(), patch: z.string(), strip: z.number().optional() },
     ({ host_id, cwd }) => `apply a patch under ${cwd} on host ${host_id}`,
     async ({ host_id, cwd, patch, strip }) => {
-      try { return text(fmtExec(await patchFile(getHost(host_id), cwd, patch, strip))); }
+      try { return execText(await patchFile(getHost(host_id), cwd, patch, strip)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -374,7 +411,7 @@ function makeServer() {
     { host_id: z.string(), path: z.string(), recursive: z.boolean().optional() },
     ({ host_id, path }) => `create directory ${path} on host ${host_id}`,
     async ({ host_id, path, recursive }) => {
-      try { return text(fmtExec(await makeDirectory(getHost(host_id), path, recursive ?? true))); }
+      try { return execText(await makeDirectory(getHost(host_id), path, recursive ?? true)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -383,7 +420,7 @@ function makeServer() {
     { host_id: z.string(), from: z.string(), to: z.string() },
     ({ host_id, from, to }) => `move ${from} → ${to} on host ${host_id}`,
     async ({ host_id, from, to }) => {
-      try { return text(fmtExec(await movePath(getHost(host_id), from, to))); }
+      try { return execText(await movePath(getHost(host_id), from, to)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -392,7 +429,7 @@ function makeServer() {
     { host_id: z.string(), from: z.string(), to: z.string(), recursive: z.boolean().optional() },
     ({ host_id, from, to }) => `copy ${from} → ${to} on host ${host_id}`,
     async ({ host_id, from, to, recursive }) => {
-      try { return text(fmtExec(await copyPath(getHost(host_id), from, to, recursive ?? true))); }
+      try { return execText(await copyPath(getHost(host_id), from, to, recursive ?? true)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -401,7 +438,7 @@ function makeServer() {
     { host_id: z.string(), path: z.string(), recursive: z.boolean().optional() },
     ({ host_id, path, recursive }) => `${recursive ? 'recursively delete' : 'delete'} ${path} on host ${host_id}`,
     async ({ host_id, path, recursive }) => {
-      try { return text(fmtExec(await removePath(getHost(host_id), path, recursive ?? false))); }
+      try { return execText(await removePath(getHost(host_id), path, recursive ?? false)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -410,7 +447,7 @@ function makeServer() {
   regTool(server, 'git_status', 'Show git status (porcelain) for a remote working tree', readOnly(
     { host_id: z.string(), cwd: z.string() },
     async ({ host_id, cwd }) => {
-      try { return text(fmtExec(await gitStatus(getHost(host_id), cwd))); }
+      try { return execText(await gitStatus(getHost(host_id), cwd)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -418,7 +455,7 @@ function makeServer() {
   regTool(server, 'git_diff', 'Show git diff for a remote working tree (optionally staged, optionally scoped to one path)', readOnly(
     { host_id: z.string(), cwd: z.string(), staged: z.boolean().optional(), path: z.string().optional() },
     async ({ host_id, cwd, staged, path }) => {
-      try { return text(fmtExec(await gitDiff(getHost(host_id), cwd, { staged, path }))); }
+      try { return execText(await gitDiff(getHost(host_id), cwd, { staged, path })); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -428,13 +465,12 @@ function makeServer() {
   server.tool('git_branch', 'List, create, checkout, or delete a branch in a remote working tree',
     { host_id: z.string(), cwd: z.string(), action: z.enum(['list', 'create', 'checkout', 'delete']),
       name: z.string().optional(), confirm: z.boolean().optional() },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     audited('git_branch', summarize, async (args) => {
-      const { host_id, cwd, action, name, confirm } = args;
-      if (action !== 'list' && !AUTO_APPROVE && confirm !== true) {
-        return text(`CONFIRMATION REQUIRED: ${action} branch ${name ?? ''} in ${cwd} on host ${host_id}\n\n` +
-                    `Re-call git_branch with confirm: true to proceed.`);
-      }
-      try { return text(fmtExec(await gitBranch(getHost(host_id), cwd, action, name))); }
+      const { host_id, cwd, action, name } = args;
+      const held = action !== 'list' && gate('git_branch', args, `${action} branch ${name ?? ''} in ${cwd} on host ${host_id}`);
+      if (held) return held;
+      try { return execText(await gitBranch(getHost(host_id), cwd, action, name)); }
       catch (e) { return err(e.message); }
     })
   );
@@ -444,7 +480,7 @@ function makeServer() {
     { host_id: z.string(), cwd: z.string(), paths: z.array(z.string()).optional() },
     ({ host_id, cwd, paths }) => `stage ${paths?.length ? paths.join(', ') : 'all changes'} in ${cwd} on host ${host_id}`,
     async ({ host_id, cwd, paths }) => {
-      try { return text(fmtExec(await gitAdd(getHost(host_id), cwd, paths))); }
+      try { return execText(await gitAdd(getHost(host_id), cwd, paths)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -453,7 +489,7 @@ function makeServer() {
     { host_id: z.string(), cwd: z.string(), message: z.string(), allow_empty: z.boolean().optional() },
     ({ host_id, cwd }) => `commit staged changes in ${cwd} on host ${host_id}`,
     async ({ host_id, cwd, message, allow_empty }) => {
-      try { return text(fmtExec(await gitCommit(getHost(host_id), cwd, message, { allowEmpty: allow_empty }))); }
+      try { return execText(await gitCommit(getHost(host_id), cwd, message, { allowEmpty: allow_empty })); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -462,7 +498,7 @@ function makeServer() {
     { host_id: z.string(), cwd: z.string(), remote: z.string().optional(), branch: z.string().optional() },
     ({ host_id, cwd, remote = 'origin', branch }) => `pull ${remote}${branch ? '/' + branch : ''} into ${cwd} on host ${host_id}`,
     async ({ host_id, cwd, remote, branch }) => {
-      try { return text(fmtExec(await gitPull(getHost(host_id), cwd, remote, branch))); }
+      try { return execText(await gitPull(getHost(host_id), cwd, remote, branch)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -471,7 +507,7 @@ function makeServer() {
     { host_id: z.string(), cwd: z.string(), remote: z.string().optional(), branch: z.string().optional(), set_upstream: z.boolean().optional() },
     ({ host_id, cwd, remote = 'origin', branch }) => `push ${cwd} to ${remote}${branch ? '/' + branch : ''} on host ${host_id}`,
     async ({ host_id, cwd, remote, branch, set_upstream }) => {
-      try { return text(fmtExec(await gitPush(getHost(host_id), cwd, remote, branch, set_upstream))); }
+      try { return execText(await gitPush(getHost(host_id), cwd, remote, branch, set_upstream)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -480,7 +516,7 @@ function makeServer() {
   regTool(server, 'service_status', 'Show systemd status for a service on a remote host', readOnly(
     { host_id: z.string(), service: z.string() },
     async ({ host_id, service }) => {
-      try { return text(fmtExec(await serviceStatus(getHost(host_id), service))); }
+      try { return execText(await serviceStatus(getHost(host_id), service)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -489,7 +525,7 @@ function makeServer() {
     { host_id: z.string(), service: z.string(), action: z.enum(['start', 'stop', 'restart', 'reload', 'enable', 'disable']) },
     ({ host_id, service, action }) => `${action} service ${service} on host ${host_id}`,
     async ({ host_id, service, action }) => {
-      try { return text(fmtExec(await serviceAction(getHost(host_id), service, action))); }
+      try { return execText(await serviceAction(getHost(host_id), service, action)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -498,7 +534,7 @@ function makeServer() {
   regTool(server, 'docker_ps', 'List running Docker containers on a remote host', readOnly(
     { host_id: z.string() },
     async ({ host_id }) => {
-      try { return text(fmtExec(await dockerPs(getHost(host_id)))); }
+      try { return execText(await dockerPs(getHost(host_id))); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -506,7 +542,7 @@ function makeServer() {
   regTool(server, 'docker_logs', 'Get recent logs from a Docker container', readOnly(
     { host_id: z.string(), container: z.string(), lines: z.number().optional() },
     async ({ host_id, container, lines }) => {
-      try { return text(fmtExec(await dockerLogs(getHost(host_id), container, lines))); }
+      try { return execText(await dockerLogs(getHost(host_id), container, lines)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -515,7 +551,7 @@ function makeServer() {
     { host_id: z.string(), container: z.string(), command: z.string() },
     ({ host_id, container, command }) => `run \`${command}\` inside container ${container} on host ${host_id}`,
     async ({ host_id, container, command }) => {
-      try { return text(fmtExec(await dockerExec(getHost(host_id), container, command))); }
+      try { return execText(await dockerExec(getHost(host_id), container, command)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -524,7 +560,7 @@ function makeServer() {
     { host_id: z.string(), container: z.string() },
     ({ host_id, container }) => `restart container ${container} on host ${host_id}`,
     async ({ host_id, container }) => {
-      try { return text(fmtExec(await dockerRestart(getHost(host_id), container))); }
+      try { return execText(await dockerRestart(getHost(host_id), container)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -533,7 +569,7 @@ function makeServer() {
     { host_id: z.string(), path: z.string(), action: z.string() },
     ({ host_id, path, action }) => `run \`docker compose ${action}\` in ${path} on host ${host_id}`,
     async ({ host_id, path, action }) => {
-      try { return text(fmtExec(await dockerCompose(getHost(host_id), path, action))); }
+      try { return execText(await dockerCompose(getHost(host_id), path, action)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -542,7 +578,7 @@ function makeServer() {
   regTool(server, 'k8s_get', 'kubectl get <resource> on a remote host (cluster access via the SSH host)', readOnly(
     { host_id: z.string(), resource: z.string(), namespace: z.string().optional(), name: z.string().optional() },
     async ({ host_id, resource, namespace, name }) => {
-      try { return text(fmtExec(await k8sGet(getHost(host_id), resource, { namespace, name }))); }
+      try { return execText(await k8sGet(getHost(host_id), resource, { namespace, name })); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -550,7 +586,7 @@ function makeServer() {
   regTool(server, 'k8s_describe', 'kubectl describe <resource> <name> on a remote host', readOnly(
     { host_id: z.string(), resource: z.string(), name: z.string(), namespace: z.string().optional() },
     async ({ host_id, resource, name, namespace }) => {
-      try { return text(fmtExec(await k8sDescribe(getHost(host_id), resource, name, { namespace }))); }
+      try { return execText(await k8sDescribe(getHost(host_id), resource, name, { namespace })); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -559,7 +595,7 @@ function makeServer() {
     { host_id: z.string(), pod: z.string(), namespace: z.string().optional(), container: z.string().optional(),
       lines: z.number().optional(), previous: z.boolean().optional() },
     async ({ host_id, pod, namespace, container, lines, previous }) => {
-      try { return text(fmtExec(await k8sLogs(getHost(host_id), pod, { namespace, container, lines, previous }))); }
+      try { return execText(await k8sLogs(getHost(host_id), pod, { namespace, container, lines, previous })); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -568,7 +604,7 @@ function makeServer() {
     { host_id: z.string(), resource: z.string(), name: z.string(), namespace: z.string().optional() },
     ({ host_id, resource, name, namespace }) => `rollout restart ${resource}/${name}${namespace ? ' in namespace ' + namespace : ''} on host ${host_id}`,
     async ({ host_id, resource, name, namespace }) => {
-      try { return text(fmtExec(await k8sRolloutRestart(getHost(host_id), resource, name, { namespace }))); }
+      try { return execText(await k8sRolloutRestart(getHost(host_id), resource, name, { namespace })); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -599,7 +635,7 @@ function makeServer() {
   regTool(server, 'job_output', 'Tail the output log of a background job', readOnly(
     { host_id: z.string(), job_id: z.string(), lines: z.number().optional() },
     async ({ host_id, job_id, lines }) => {
-      try { return text(fmtExec(await jobOutput(getHost(host_id), job_id, lines))); }
+      try { return execText(await jobOutput(getHost(host_id), job_id, lines)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -608,7 +644,7 @@ function makeServer() {
     { host_id: z.string(), job_id: z.string(), signal: z.string().optional() },
     ({ job_id, signal = 'TERM' }) => `send SIG${signal} to job ${job_id}`,
     async ({ host_id, job_id, signal }) => {
-      try { return text(fmtExec(await stopJob(getHost(host_id), job_id, signal))); }
+      try { return execText(await stopJob(getHost(host_id), job_id, signal)); }
       catch (e) { return err(e.message); }
     }
   ));
@@ -637,7 +673,7 @@ function makeServer() {
     async ({ session_id, command, timeout_ms }) => {
       try {
         const r = await shellRun(session_id, command, timeout_ms);
-        return text(`${r.output}${r.timedOut ? '\n[timed out waiting for completion]' : `\nExit: ${r.exitCode}`}`);
+        return noteExit(text(`${r.output}${r.timedOut ? '\n[timed out waiting for completion]' : `\nExit: ${r.exitCode}`}`), r.exitCode ?? -1);
       } catch (e) { return err(e.message); }
     }
   ));
@@ -660,13 +696,13 @@ function makeServer() {
 
   // ── tunnels ──────────────────────────────────────────────────────────────────
   regTool(server, 'open_tunnel', 'Open an SSH port-forward tunnel to a remote host port', mutating(
-    { host_id: z.string(), remote_port: z.number(), local_port: z.number().optional() },
+    { host_id: z.string(), remote_port: z.number().int().min(1).max(65535), local_port: z.number().int().min(0).max(65535).optional() },
     ({ host_id, remote_port }) => `open a tunnel to ${host_id}:${remote_port}`,
     async ({ host_id, remote_port, local_port }) => {
       try {
-        const { conn, stream, localPort } = await openTunnel(getHost(host_id), remote_port, local_port);
-        const id = registerTunnel({ hostId: host_id, remotePort: remote_port, localPort, conn, stream });
-        return text(`Tunnel open: 127.0.0.1:${localPort} → ${host_id}:${remote_port}\nTunnel ID: ${id}`);
+        const { close, localPort } = await openTunnel(getHost(host_id), remote_port, local_port);
+        const id = registerTunnel({ hostId: host_id, remotePort: remote_port, localPort, close });
+        return text(`Tunnel open: 127.0.0.1:${localPort} (on the Conduit server) → ${host_id}:${remote_port}\nTunnel ID: ${id}`);
       } catch (e) { return err(e.message); }
     }
   ));
@@ -702,29 +738,26 @@ function makeServer() {
 }
 
 // ── HTTP server ───────────────────────────────────────────────────────────────
-const httpServer = http.createServer(async (req, res) => {
+async function handle(req, res) {
   const url = new URL(req.url, `http://localhost`);
   const parts = url.pathname.split('/').filter(Boolean);
-
-  // CORS for browser UI
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Conduit-Secret');
-  if (req.method === 'OPTIONS') { res.writeHead(204).end(); return; }
+  const json = (data, status = 200, extraHeaders = {}) => {
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...extraHeaders });
+    res.end(JSON.stringify(data));
+  };
 
   if (url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' }).end('ok');
     return;
   }
 
-  // Browser session endpoints used by the web UI (same origin via the proxy).
+  // No CORS headers are sent: the UI is same-origin, and other sites get nothing.
+  if (parts[0] === 'api' && !originAllowed(req)) return json({ error: 'Cross-origin request refused' }, 403);
+
+  // Browser session endpoints used by the web UI.
   if (parts[0] === 'api' && (parts[1] === 'login' || parts[1] === 'logout' || parts[1] === 'session')) {
-    const json = (data, status = 200, extraHeaders = {}) => {
-      res.writeHead(status, { 'Content-Type': 'application/json', ...extraHeaders });
-      res.end(JSON.stringify(data));
-    };
     if (parts[1] === 'session' && req.method === 'GET') {
-      // 200 when logged in, 401 otherwise — nginx uses this as its auth check for /ttyd.
+      // 200 when logged in, 401 otherwise. nginx uses this to guard /ttyd.
       return isAuthorized(req) ? json({ authenticated: true }) : json({ authenticated: false }, 401);
     }
     if (parts[1] === 'logout' && req.method === 'POST') {
@@ -733,15 +766,19 @@ const httpServer = http.createServer(async (req, res) => {
       return json({ ok: true }, 200, { 'Set-Cookie': sessionCookie(req, '', 0) });
     }
     if (parts[1] === 'login' && req.method === 'POST') {
-      const ip = req.socket.remoteAddress || 'unknown';
+      // X-Real-IP is trusted only from the local nginx; anyone else could forge it.
+      const peer = req.socket.remoteAddress || 'unknown';
+      const local = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+      const ip = (local && req.headers['x-real-ip']) || peer;
       if (!loginAllowed(ip)) return json({ error: 'Too many attempts. Wait a minute.' }, 429);
-      let raw = '';
-      for await (const chunk of req) raw += chunk;
+      const raw = await readBody(req, 4096);
       let given = '';
       try { given = JSON.parse(raw).secret || ''; } catch { /* handled below */ }
       if (!secretsMatch(given, DASHBOARD_SECRET)) return json({ error: 'Wrong key' }, 401);
+      const now = Date.now();
+      for (const [t, exp] of sessions) if (exp < now) sessions.delete(t);
       const token = crypto.randomBytes(32).toString('hex');
-      sessions.set(token, Date.now() + SESSION_TTL_MS);
+      sessions.set(token, now + SESSION_TTL_MS);
       return json({ ok: true }, 200, {
         'Set-Cookie': sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000)),
       });
@@ -750,22 +787,26 @@ const httpServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // REST: /api/hosts — holds SSH credentials, so it requires the same
-  // secret as the MCP endpoint (Authorization: Bearer <secret> or
-  // X-Conduit-Secret: <secret>). Previously unauthenticated.
-  if (parts[0] === 'api' && parts[1] === 'hosts') {
-    if (!isAuthorized(req)) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Unauthorized' }));
-      return;
+  // Dashboard approvals. Dashboard credentials only: never the MCP secret.
+  if (parts[0] === 'api' && parts[1] === 'approvals') {
+    if (!isAuthorized(req)) return json({ error: 'Unauthorized' }, 401);
+    if (req.method === 'GET' && !parts[2]) return json({ enabled: DASHBOARD_APPROVAL, requests: listApprovals() });
+    if (req.method === 'POST' && parts[2]) {
+      try {
+        const { approve } = JSON.parse(await readBody(req, 4096));
+        decideApproval(parts[2], approve === true);
+        auditLog({ tool: 'dashboard_approval', id: parts[2], approved: approve === true, ok: true });
+        return json({ ok: true });
+      } catch (e) { return json({ error: e.message }, e.status || 400); }
     }
+    res.writeHead(404).end();
+    return;
+  }
+
+  // REST: /api/hosts holds SSH credentials, so it needs dashboard credentials.
+  if (parts[0] === 'api' && parts[1] === 'hosts') {
+    if (!isAuthorized(req)) return json({ error: 'Unauthorized' }, 401);
     const id = parts[2];
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    const json = (data, status = 200) => {
-      res.writeHead(status, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(data));
-    };
     try {
       // The dashboard never needs the raw secret back once it's stored —
       // only whether one is set, so it can render "configured" / "not set".
@@ -776,17 +817,6 @@ const httpServer = http.createServer(async (req, res) => {
         return { ...rest, hasPassword: Boolean(h.password) };
       };
       const redactAll = (hosts) => hosts.map(redactHost);
-
-      // Never let a PATCH-style edit silently wipe a stored password just
-      // because the client's form has no password field and sent none —
-      // only overwrite it when the caller explicitly supplies a non-empty
-      // string, and let `password: ""` or `password: null` clear it on
-      // purpose (e.g. switching a host over to key-based auth).
-      const sanitizePatch = (patch) => {
-        if (!Object.prototype.hasOwnProperty.call(patch, 'password')) return patch;
-        if (patch.password === undefined) { const { password, ...rest } = patch; return rest; }
-        return patch;
-      };
 
       // GET /api/hosts/<id>/password — reveals a saved password so the
       // dashboard can type it into the SSH prompt on "Open terminal".
@@ -813,22 +843,19 @@ const httpServer = http.createServer(async (req, res) => {
       }
 
       if (req.method === 'GET' && !id)   return json({ hosts: redactAll(loadHosts()) });
-      if (req.method === 'POST' && !id)  return json({ hosts: redactAll(addHost(JSON.parse(body))) });
-      if (req.method === 'PUT' && id)    return json({ hosts: redactAll(updateHost(id, sanitizePatch(JSON.parse(body)))) });
+      if (req.method === 'POST' && !id)  return json({ hosts: redactAll(addHost(JSON.parse(await readBody(req, MAX_API_BODY)))) });
+      if (req.method === 'PUT' && id)    return json({ hosts: redactAll(updateHost(id, JSON.parse(await readBody(req, MAX_API_BODY)))) });
       if (req.method === 'DELETE' && id) return json({ hosts: redactAll(deleteHost(id)) });
       res.writeHead(404).end();
     } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: e.message }));
+      json({ error: e.message }, e.status || 400);
     }
     return;
   }
 
   // MCP: /mcp/<secret>
   if (parts[0] === 'mcp' && secretsMatch(parts[1], SECRET)) {
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const raw = Buffer.concat(chunks).toString('utf8');
+    const raw = await readBody(req, MAX_MCP_BODY);
 
     let parsedBody;
     if (raw.trim()) {
@@ -854,11 +881,19 @@ const httpServer = http.createServer(async (req, res) => {
   }
 
   res.writeHead(404).end('not found');
+}
+
+const httpServer = http.createServer((req, res) => {
+  handle(req, res).catch((e) => {
+    console.error('[conduit-mcp] request failed:', e.message);
+    if (!res.headersSent) res.writeHead(e.status || 500, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(JSON.stringify({ error: e.status ? e.message : 'Internal error' }));
+  });
 });
 
 httpServer.listen(PORT, '0.0.0.0', () => {
   console.log(`[conduit-mcp] listening on :${PORT}`);
   console.log(`[conduit-mcp] MCP endpoint: /mcp/<secret>`);
   console.log(`[conduit-mcp] REST: /api/hosts`);
-  console.log(`[conduit-mcp] mutating tools require confirm:true${AUTO_APPROVE ? ' (CONDUIT_AUTO_APPROVE is on — confirmation is skipped)' : ''}`);
+  console.log(`[conduit-mcp] approval: ${AUTO_APPROVE ? 'OFF (CONDUIT_AUTO_APPROVE)' : DASHBOARD_APPROVAL ? 'human, in the web UI' : 'confirm:true'}`);
 });

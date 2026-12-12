@@ -1,24 +1,20 @@
 import { randomUUID } from 'node:crypto';
-import { sshExec } from './ssh.js';
-import { sftpWrite, sftpDelete } from './ssh.js';
-import { shQuote } from './util.js';
+import { sshExec, sftpWrite, sftpDelete } from './ssh.js';
+import { shQuote, operand } from './util.js';
 
-const git = (cwd, args) => `git -C ${shQuote(cwd)} ${args}`;
+// core.fsmonitor in a repo's own config runs a program on `git status`.
+const git = (cwd, args) => `git -c core.fsmonitor=false -C ${shQuote(cwd)} ${args}`;
 
 export const gitStatus = (h, cwd) =>
   sshExec(h, git(cwd, '-c color.ui=false status --porcelain=v1 -b'));
 
 export const gitDiff = (h, cwd, { staged = false, path } = {}) =>
-  sshExec(h, git(cwd, `-c color.ui=false diff ${staged ? '--cached' : ''} ${path ? '-- ' + shQuote(path) : ''}`));
+  sshExec(h, git(cwd, `-c color.ui=false diff --no-ext-diff --no-textconv ${staged ? '--cached' : ''} ${path ? '-- ' + shQuote(path) : ''}`));
 
-export const gitAdd = (h, cwd, paths) => {
-  const args = paths && paths.length ? paths.map(shQuote).join(' ') : '-A';
-  return sshExec(h, git(cwd, `add ${args}`));
-};
+export const gitAdd = (h, cwd, paths) =>
+  sshExec(h, git(cwd, paths?.length ? `add -- ${paths.map(shQuote).join(' ')}` : 'add -A'));
 
-// Commit message goes through a temp file (git commit -F), never inline on
-// the command line — avoids any quoting edge case with newlines, quotes, or
-// a message that happens to start with '-'.
+// The message goes through a temp file (git commit -F), never the command line.
 export async function gitCommit(h, cwd, message, { allowEmpty = false } = {}) {
   const tmp = `/tmp/conduit-${randomUUID()}.msg`;
   await sftpWrite(h, tmp, message);
@@ -32,15 +28,15 @@ export async function gitCommit(h, cwd, message, { allowEmpty = false } = {}) {
 export async function gitBranch(h, cwd, action, name) {
   switch (action) {
     case 'list':     return sshExec(h, git(cwd, '-c color.ui=false branch -a -v'));
-    case 'create':   return sshExec(h, git(cwd, `checkout -b ${shQuote(name)}`));
-    case 'checkout': return sshExec(h, git(cwd, `checkout ${shQuote(name)}`));
-    case 'delete':   return sshExec(h, git(cwd, `branch -d ${shQuote(name)}`));
+    case 'create':   return sshExec(h, git(cwd, `checkout -b ${operand(name, 'branch name')}`));
+    case 'checkout': return sshExec(h, git(cwd, `checkout ${operand(name, 'branch name')}`));
+    case 'delete':   return sshExec(h, git(cwd, `branch -d ${operand(name, 'branch name')}`));
     default: throw new Error(`Unknown branch action "${action}" (expected list|create|checkout|delete)`);
   }
 }
 
-export const gitPull = (h, cwd, remote = 'origin', branch) =>
-  sshExec(h, git(cwd, `pull ${shQuote(remote)} ${branch ? shQuote(branch) : ''}`), 60000);
+export const gitPull = async (h, cwd, remote = 'origin', branch) =>
+  sshExec(h, git(cwd, `pull ${operand(remote, 'remote')} ${branch ? operand(branch, 'branch') : ''}`), 60000);
 
-export const gitPush = (h, cwd, remote = 'origin', branch, setUpstream = false) =>
-  sshExec(h, git(cwd, `push ${setUpstream ? '-u' : ''} ${shQuote(remote)} ${branch ? shQuote(branch) : ''}`), 60000);
+export const gitPush = async (h, cwd, remote = 'origin', branch, setUpstream = false) =>
+  sshExec(h, git(cwd, `push ${setUpstream ? '-u' : ''} ${operand(remote, 'remote')} ${branch ? operand(branch, 'branch') : ''}`), 60000);
