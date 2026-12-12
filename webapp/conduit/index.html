@@ -397,7 +397,8 @@
       justify-content: center;
     }
     #modal-overlay.open { display: flex; }
-    #secret-overlay { display: none; }
+    #secret-overlay, #pw-overlay { display: none; }
+    #pw-overlay.open { display: flex; }
     #secret-overlay.open { display: flex; }
 
     #modal {
@@ -665,6 +666,24 @@
   </div>
 </div>
 
+<!-- Per-session SSH password prompt (never stored; typed into the SSH prompt) -->
+<div id="pw-overlay" style="position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:200; align-items:center; justify-content:center;">
+  <div style="background:var(--surface); border:1px solid var(--border); border-radius:12px; width:380px; max-width:calc(100vw - 32px); padding:24px;">
+    <h2 id="pw-title" style="font-size:15px; font-weight:600; margin-bottom:8px; color:var(--fg);">SSH password</h2>
+    <p style="font-size:12px; color:var(--muted); margin-bottom:16px;">Used once for this terminal session. Not saved.</p>
+    <form id="pw-form" autocomplete="off">
+      <div class="form-group">
+        <label>Password</label>
+        <input id="pw-input" type="password" autocomplete="new-password" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn-ghost" id="pw-cancel">Cancel</button>
+        <button type="submit" class="btn-primary">Connect</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <!-- Dashboard secret gate (separate from the MCP secret) -->
 <div id="secret-overlay" style="position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:200; align-items:center; justify-content:center;">
   <div style="background:var(--surface); border:1px solid var(--border); border-radius:12px; width:380px; max-width:calc(100vw - 32px); padding:24px;">
@@ -816,13 +835,15 @@ function sshCommandFor(host) {
   return parts.join(' ') + '\r';
 }
 
-function connectTtyd(slot, term, fit, initialCommand) {
+function connectTtyd(slot, term, fit, initialCommand, autoPassword) {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const base  = MCP_API.replace(/^https?/, proto);
   const url   = `${base}/ttyd/${slot}/ws`;
 
   let ws;
   let dead = false;
+  let pwTail = '';           // recent output, to spot the ssh password prompt
+  let pw = autoPassword || null;  // held in memory only; cleared after one use
 
   function connect() {
     ws = new WebSocket(url);
@@ -841,7 +862,18 @@ function connectTtyd(slot, term, fit, initialCommand) {
     ws.onmessage = ({ data }) => {
       if (typeof data === 'string') {
         const type = data[0], payload = data.slice(1);
-        if (type === '1') term.write(payload);
+        if (type === '1') {
+          term.write(payload);
+          if (pw) {
+            pwTail = (pwTail + payload).slice(-200);
+            // Strip ANSI colour codes before matching "...password:" at the prompt.
+            if (/password[^\r\n]*:\s*$/i.test(pwTail.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''))) {
+              ws.send('1' + pw + '\r');
+              pw = null;
+              pwTail = '';
+            }
+          }
+        }
       } else {
         // binary frame — raw output
         term.write(new Uint8Array(data));
@@ -875,13 +907,46 @@ function connectTtyd(slot, term, fit, initialCommand) {
   return {
     dispose() {
       dead = true;
+      pw = null;
       ro.disconnect();
       ws?.close();
     }
   };
 }
 
-function openTab(host) {
+// Resolves to the typed password ('' if left blank) or null if cancelled.
+function askHostPassword(host) {
+  return new Promise(resolve => {
+    const overlay = document.getElementById('pw-overlay');
+    const input   = document.getElementById('pw-input');
+    document.getElementById('pw-title').textContent = `SSH password — ${host.user}@${host.host}`;
+    input.value = '';
+    overlay.classList.add('open');
+    input.focus();
+    const finish = (val) => {
+      overlay.classList.remove('open');
+      input.value = '';
+      form.removeEventListener('submit', onSubmit);
+      cancelBtn.removeEventListener('click', onCancel);
+      resolve(val);
+    };
+    const onSubmit = (e) => { e.preventDefault(); finish(input.value); };
+    const onCancel = () => finish(null);
+    const form = document.getElementById('pw-form');
+    const cancelBtn = document.getElementById('pw-cancel');
+    form.addEventListener('submit', onSubmit);
+    cancelBtn.addEventListener('click', onCancel);
+  });
+}
+
+async function openTab(host) {
+  // Hosts without a key need a password typed in; ask once per session.
+  let autoPassword = null;
+  if (host && !host.keyPath) {
+    autoPassword = await askHostPassword(host);
+    if (autoPassword === null) return;   // cancelled
+    if (autoPassword === '') autoPassword = null;  // blank: user types it at the prompt
+  }
   const usedSlots = tabs.map(t => t.slot);
   let slot = null;
   for (let i = 1; i <= MAX_SLOTS; i++) {
@@ -898,7 +963,7 @@ function openTab(host) {
   document.getElementById('terminal-area').appendChild(pane);
 
   const { term, fit } = makeTerm(pane);
-  const conn = connectTtyd(slot, term, fit, host ? sshCommandFor(host) : null);
+  const conn = connectTtyd(slot, term, fit, host ? sshCommandFor(host) : null, autoPassword);
 
   // tap terminal on mobile → focus (brings up keyboard)
   pane.addEventListener('touchend', () => term.focus(), { passive: true });
