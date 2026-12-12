@@ -981,13 +981,18 @@ document.addEventListener('keydown', e => {
 function authHeaders(extra = {}) { return extra; }
 
 // True when the browser holds a valid session cookie.
-async function sessionActive() {
+// Returns '' when the API session is OK, otherwise a short reason to show the user.
+async function sessionCheck() {
   try {
     const r = await fetch(`${MCP_API}/api/session`, { credentials: 'same-origin' });
-    return r.ok;
-  } catch {
-    return false;
+    return r.ok ? '' : `HTTP ${r.status} from /api/session`;
+  } catch (e) {
+    return `network error (${e.message})`;
   }
+}
+
+async function sessionActive() {
+  return (await sessionCheck()) === '';
 }
 
 async function loadHosts() {
@@ -1332,8 +1337,9 @@ document.getElementById('terminal-area').addEventListener('touchend', async e =>
 // ── Init ──
 // Terminals need a session, so open the first tab only once we're logged in.
 async function startApp() {
-  while (!(await sessionActive())) {
-    showConnectionError('Cannot reach the Conduit API. Retrying…');
+  let err;
+  while ((err = await sessionCheck())) {
+    showConnectionError(`Cannot reach the Conduit API: ${err}. Retrying…`);
     await new Promise(r => setTimeout(r, 3000));
   }
   showConnectionError('');
