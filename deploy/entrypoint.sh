@@ -76,6 +76,11 @@ for i in $(seq 1 "$MAX_SLOTS"); do
         }"
 done
 
+SECURITY_HEADERS='add_header X-Frame-Options DENY always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
+        add_header Content-Security-Policy "default-src '\''self'\''; script-src '\''self'\''; style-src '\''self'\'' '\''unsafe-inline'\''; img-src '\''self'\'' data:; font-src '\''self'\'' data:; connect-src '\''self'\'' ws: wss:; frame-ancestors '\''none'\''" always;'
+
 cat > /etc/nginx/nginx.conf <<NGINX
 worker_processes auto;
 error_log /dev/stderr warn;
@@ -102,10 +107,7 @@ http {
         root /var/www/conduit;
         index index.html;
 
-        add_header X-Frame-Options DENY always;
-        add_header X-Content-Type-Options nosniff always;
-        add_header Referrer-Policy no-referrer always;
-        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'" always;
+        ${SECURITY_HEADERS}
 
         location /health {
             return 200 "ok";
@@ -115,7 +117,7 @@ http {
         location /config.js {
             alias /var/www/conduit/config.js;
             add_header Cache-Control "no-cache";
-            add_header X-Content-Type-Options nosniff always;
+            ${SECURITY_HEADERS}
         }
 
         # Terminal access is checked against the API session, with the key added here.
@@ -134,6 +136,13 @@ ${NGINX_TTYD_BLOCKS}
             proxy_set_header Host \$http_host;
             proxy_set_header X-Forwarded-Proto \$forwarded_proto;
             proxy_set_header X-Real-IP \$remote_addr;
+        }
+
+        # Re-check the page on every load, so an old UI is not reused after an
+        # update. An add_header here drops the server ones, so repeat them.
+        location = /index.html {
+            add_header Cache-Control "no-cache";
+            ${SECURITY_HEADERS}
         }
 
         location / {
