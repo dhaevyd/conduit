@@ -4,6 +4,7 @@ set -e
 MAX_SLOTS="${MAX_SLOTS:-10}"
 TTYD_BASE="${TTYD_BASE_PORT:-7680}"
 MCP_UPSTREAM="${MCP_UPSTREAM:-http://conduit-mcp:8932}"
+: "${DASHBOARD_SECRET:?DASHBOARD_SECRET must be set for conduit-home}"
 SHELL_BIN="${SHELL_BIN:-/bin/zsh}"
 TTYD_THEME='{"background":"#1a1b26","foreground":"#c0caf5","cursor":"#c0caf5","black":"#15161e","red":"#f7768e","green":"#9ece6a","yellow":"#e0af68","blue":"#7aa2f7","magenta":"#bb9af7","cyan":"#2ac3de","white":"#a9b1d6"}'
 
@@ -79,34 +80,26 @@ http {
             add_header Cache-Control "no-cache";
         }
 
-        # Terminal access requires a logged-in session (checked against conduit-mcp).
+        # Terminal access is checked against conduit-mcp, with the key added here.
         location = /_auth {
             internal;
             proxy_pass ${MCP_UPSTREAM}/api/session;
             proxy_pass_request_body off;
             proxy_set_header Content-Length "";
-            proxy_set_header Cookie \$http_cookie;
             proxy_set_header Host \$host;
+            proxy_set_header X-Conduit-Secret "${DASHBOARD_SECRET}";
         }
 
-        # Same-origin API: the UI talks to conduit-mcp through this server, so
-        # the browser never needs a separate host or a stored key.
+        # Same-origin API. The dashboard key is added here, on the server, so
+        # the browser never sees it and never has to log in.
         location /api/ {
             proxy_pass ${MCP_UPSTREAM};
             proxy_set_header Host \$host;
             proxy_set_header X-Forwarded-Proto \$scheme;
             proxy_set_header X-Forwarded-For \$remote_addr;
-            proxy_set_header Cookie \$http_cookie;
-            proxy_pass_header Set-Cookie;
+            proxy_set_header X-Conduit-Secret "${DASHBOARD_SECRET}";
         }
 ${NGINX_TTYD_BLOCKS}
-
-        location /api/ {
-            proxy_pass http://conduit-mcp:8932/api/;
-            proxy_set_header Host \$host;
-            proxy_set_header X-Real-IP \$remote_addr;
-            add_header Access-Control-Allow-Origin *;
-        }
 
         location / {
             try_files \$uri /index.html;

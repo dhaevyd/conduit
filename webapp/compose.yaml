@@ -5,6 +5,9 @@ services:
     restart: unless-stopped
     environment:
       MAX_SLOTS: "${MAX_SLOTS:-10}"
+      # Used server-side by the web proxy to authenticate UI requests; the
+      # browser never receives it.
+      DASHBOARD_SECRET: "${DASHBOARD_SECRET}"
       TTYD_BASE_PORT: "7680"
       MCP_API_URL: ""
       TZ: "${TZ:-Europe/Dublin}"

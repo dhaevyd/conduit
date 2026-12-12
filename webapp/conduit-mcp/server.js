@@ -725,7 +725,7 @@ const httpServer = http.createServer(async (req, res) => {
     };
     if (parts[1] === 'session' && req.method === 'GET') {
       // 200 when logged in, 401 otherwise — nginx uses this as its auth check for /ttyd.
-      return sessionValid(req) ? json({ authenticated: true }) : json({ authenticated: false }, 401);
+      return isAuthorized(req) ? json({ authenticated: true }) : json({ authenticated: false }, 401);
     }
     if (parts[1] === 'logout' && req.method === 'POST') {
       const token = parseCookies(req)[SESSION_COOKIE];
