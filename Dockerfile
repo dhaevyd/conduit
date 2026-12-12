@@ -28,11 +28,23 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HOSTS_FILE=/app/data/hosts.yaml \
     AUDIT_LOG_FILE=/app/data/audit.log
 
+ARG TTYD_VERSION=1.7.7
+ARG TARGETARCH
+
+# ttyd is not packaged in Debian bookworm, so use the pinned release binary.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      nginx tmux zsh ttyd openssh-client git curl ca-certificates \
+      nginx tmux zsh openssh-client git curl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && rm -f /etc/nginx/sites-enabled/default
+ && rm -f /etc/nginx/sites-enabled/default \
+ && case "${TARGETARCH:-amd64}" in \
+      amd64) TTYD_ARCH=x86_64 ;; \
+      arm64) TTYD_ARCH=aarch64 ;; \
+      *) echo "unsupported arch ${TARGETARCH}" && exit 1 ;; \
+    esac \
+ && curl -fsSL "https://github.com/tsl0922/ttyd/releases/download/${TTYD_VERSION}/ttyd.${TTYD_ARCH}" \
+      -o /usr/local/bin/ttyd \
+ && chmod +x /usr/local/bin/ttyd
 
 # API
 WORKDIR /app
