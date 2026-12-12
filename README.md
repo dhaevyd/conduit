@@ -51,6 +51,7 @@ turned off under Settings).
 | Mode | How to enable | Who approves |
 |---|---|---|
 | Ask me (default) | Settings, or `CONDUIT_APPROVAL=dashboard` | A signed-in person, on the Approvals screen. The call is held for 45 seconds; after that the agent repeats it once approved. Requests expire after 10 minutes. |
+| Ask me in chat | Settings, or `CONDUIT_APPROVAL=chat` | A person, in a prompt shown by the agent's app (MCP elicitation, protocol 2026-07-28). Apps that cannot show one use the Approvals screen. Conduit trusts the app to report a person's answer. |
 | Agent confirms | Settings, or `CONDUIT_APPROVAL=confirm` | Nobody: the agent sends `confirm: true` itself. |
 | Run everything | Settings, or `CONDUIT_AUTO_APPROVE=true` | Nobody. |
 

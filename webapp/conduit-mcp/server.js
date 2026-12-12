@@ -1,7 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
+import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
 import { loadHosts, addHost, updateHost, deleteHost } from './hosts.js';
 import { sshExec, sshScript, sftpRead, sftpWrite, sftpList, sftpDelete, openTunnel } from './ssh.js';
@@ -134,9 +134,12 @@ function summarize(args) {
 // the confirm-before-acting gate from approval.js. `def` is the output of
 // approval.js's `readOnly(schema, handler)` or `mutating(schema, describe, handler)`.
 function regTool(server, ctx, name, description, def) {
-  server.tool(name, description, def.schema, def.annotations,
-    audited(name, summarize, (args, tool) => def.handler(args, tool, ctx)));
+  server.registerTool(name, { description, inputSchema: def.schema, annotations: def.annotations },
+    audited(name, summarize, (args, tool, mcp) => def.handler(args, tool, callContext(ctx, mcp))));
 }
+
+// What the approval gate needs to know about one call.
+const callContext = (ctx, mcp) => ({ name: ctx.name, mcp, get gone() { return ctx.gone; } });
 
 // Approval messages name the host; its id means nothing to the person deciding.
 function nameHosts(message) {
@@ -149,8 +152,8 @@ function nameHosts(message) {
 // of agents can connect without session bookkeeping. The secret lives in the
 // endpoint path, not in the transport.
 const INSTRUCTIONS = `Conduit gives you a shell and file access on the operator's SSH hosts (list_servers for ids).
-Commands that only read run immediately. Anything that changes state waits for the operator to approve it in the
-Conduit web UI; if a call returns APPROVAL REQUIRED, tell the operator and then repeat the identical call.
+Commands that only read run immediately. Anything that changes state waits for the operator to approve it, in a
+prompt in the chat or in the Conduit web UI; if a call returns APPROVAL REQUIRED, tell the operator and then repeat the identical call.
 For auto-run, keep to plain read commands: no redirects to files, no $() or variables, no sudo, no xargs or awk.
 The terminal tools read and type into the tabs the operator has open in the web UI.`;
 
@@ -439,13 +442,15 @@ function makeServer(ctx) {
 
   // git_branch covers both a harmless listing and state-changing actions
   // (create/checkout/delete) in one tool; only the latter require confirm.
-  server.tool('git_branch', 'List, create, checkout, or delete a branch in a remote working tree',
-    { host_id: z.string(), cwd: z.string(), action: z.enum(['list', 'create', 'checkout', 'delete']),
+  server.registerTool('git_branch', {
+    description: 'List, create, checkout, or delete a branch in a remote working tree',
+    inputSchema: { host_id: z.string(), cwd: z.string(), action: z.enum(['list', 'create', 'checkout', 'delete']),
       name: z.string().optional(), confirm: z.boolean().optional() },
-    { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-    audited('git_branch', summarize, async (args) => {
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  },
+    audited('git_branch', summarize, async (args, _tool, mcp) => {
       const { host_id, cwd, action, name } = args;
-      const held = action !== 'list' && await gate('git_branch', args, `${action} branch ${name ?? ''} in ${cwd} on host ${host_id}`, ctx);
+      const held = action !== 'list' && await gate('git_branch', args, `${action} branch ${name ?? ''} in ${cwd} on host ${host_id}`, callContext(ctx, mcp));
       if (held) return held;
       try { return execText(await gitBranch(getHost(host_id), cwd, action, name)); }
       catch (e) { return err(e.message); }
@@ -803,7 +808,7 @@ async function handle(req, res) {
   // Dashboard approvals. Dashboard credentials only: never the MCP secret.
   if (parts[0] === 'api' && parts[1] === 'approvals') {
     if (!isAuthorized(req)) return json({ error: 'Unauthorized' }, 401);
-    if (req.method === 'GET' && !parts[2]) return json({ enabled: approvalMode() === 'dashboard', requests: listApprovals() });
+    if (req.method === 'GET' && !parts[2]) return json({ enabled: ['dashboard', 'chat'].includes(approvalMode()), requests: listApprovals() });
     if (req.method === 'POST' && parts[2]) {
       // A person decides. The API key is not enough: an agent that can read the
       // container's environment would otherwise approve its own requests.
@@ -895,16 +900,14 @@ async function handle(req, res) {
       catch { parsedBody = raw; }
     }
 
+    // Serves 2026-07-28 and older clients, statelessly in both cases.
     const ctx = { gone: false, name: nameHosts };
-    const mcpServer = makeServer(ctx);
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    res.on('close', () => { ctx.gone = true; transport.close(); mcpServer.close(); });
-
+    res.on('close', () => { ctx.gone = true; });
+    const onerror = (e) => console.error('[conduit-mcp] MCP request failed:', e.message);
     try {
-      await mcpServer.connect(transport);
-      await transport.handleRequest(req, res, parsedBody);
+      await toNodeHandler(createMcpHandler(() => makeServer(ctx), { onerror }), { onerror })(req, res, parsedBody);
     } catch (e) {
-      console.error('[conduit-mcp] MCP request failed:', e.message);
+      onerror(e);
       if (!res.headersSent) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null }));

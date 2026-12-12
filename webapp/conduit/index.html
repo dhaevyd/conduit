@@ -61,6 +61,7 @@
                   <legend>When an agent wants to change something</legend>
                   <p class="quiet">Commands that only read always run straight away.</p>
                   <label class="choice"><input type="radio" name="mode" value="dashboard" /><span><strong>Ask me</strong><small>Each change waits on the Approvals screen until you approve it.</small></span></label>
+                  <label class="choice"><input type="radio" name="mode" value="chat" /><span><strong>Ask me in the chat</strong><small>The agent's app shows the prompt, and Conduit trusts its answer. Apps that cannot show one use the Approvals screen.</small></span></label>
                   <label class="choice"><input type="radio" name="mode" value="confirm" /><span><strong>Let the agent confirm</strong><small>The agent repeats the call with confirm set. You are not asked.</small></span></label>
                   <label class="choice"><input type="radio" name="mode" value="off" /><span><strong>Run everything</strong><small>No check at all.</small></span></label>
                   <p class="warning" id="approval-locked" hidden>Fixed by an environment variable on the server.</p>

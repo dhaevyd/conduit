@@ -41,10 +41,10 @@ export function noteExit(result, code) { exitCodes.set(result, code); return res
 
 // Records every call with what actually happened: ran, failed, or held back.
 export function audited(toolName, summarize, handler) {
-  return async (args) => {
+  return async (args, extra) => {
     const base = { tool: toolName, ...summarize(args) };
     try {
-      const result = await handler(args, toolName);
+      const result = await handler(args, toolName, extra);
       if (wasGated(result)) auditLog({ ...base, ok: false, outcome: 'not_run_needs_approval' });
       else {
         const exitCode = exitCodes.get(result);

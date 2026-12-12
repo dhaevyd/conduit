@@ -1,16 +1,21 @@
 import { z } from 'zod';
+import { inputRequired } from '@modelcontextprotocol/server';
 import { createHash, randomUUID } from 'node:crypto';
 import { getSetting, setSetting } from './auth.js';
+import { auditLog } from './audit.js';
 
 // Calls that only read run at once (see classify.js). Everything else follows
 // one of these policies:
 //   dashboard  (default) a person approves each exact call in the web UI.
+//   chat       a person answers a prompt shown by the MCP client (elicitation,
+//              protocol 2026-07-28). Clients that cannot show one fall back to
+//              dashboard. The client is trusted to relay a person's answer.
 //   confirm    the caller passes confirm:true. A speed bump, not an approval:
 //              the agent can send it itself.
 //   off        no gate at all.
 // Set on the Settings page. CONDUIT_APPROVAL or CONDUIT_AUTO_APPROVE=true in the
 // environment override it and lock the setting.
-export const APPROVAL_MODES = ['dashboard', 'confirm', 'off'];
+export const APPROVAL_MODES = ['dashboard', 'chat', 'confirm', 'off'];
 const fromEnv = process.env.CONDUIT_AUTO_APPROVE === 'true' ? 'off'
   : APPROVAL_MODES.includes(process.env.CONDUIT_APPROVAL) ? process.env.CONDUIT_APPROVAL : null;
 
@@ -24,6 +29,7 @@ export function setApprovalMode(mode) {
   if (!APPROVAL_MODES.includes(mode)) throw new Error('Unknown approval mode');
   setSetting('approval_mode', mode);
   requests.clear(); // nothing approved under the old mode carries over
+  asks.clear();
 }
 
 const TTL_MS = 10 * 60 * 1000;
@@ -39,6 +45,50 @@ export const wasGated = (result) => gated.has(result);
 
 function blocked(message) {
   const result = { content: [{ type: 'text', text: message }] };
+  gated.add(result);
+  return result;
+}
+
+// Prompts sent to a client and not yet answered: requestState -> call.
+const asks = new Map();
+
+function canPrompt(mcp) {
+  const e = mcp?.mcpReq?.envelope?.['io.modelcontextprotocol/clientCapabilities']?.elicitation;
+  // An empty object means form support; a url-only client cannot show a form.
+  return Boolean(e) && (Boolean(e.form) || !e.url);
+}
+
+// Returns null to run the call, or the prompt / refusal to send back.
+function askInChat(tool, args, description, mcp) {
+  const hash = fingerprint(tool, args);
+  for (const [id, a] of asks) if (a.at < Date.now() - TTL_MS) asks.delete(id);
+
+  const state = mcp.mcpReq.requestState?.();
+  const ask = typeof state === 'string' ? asks.get(state) : undefined;
+  const answer = mcp.mcpReq.inputResponses?.approve;
+  if (ask && ask.hash === hash && answer) {
+    asks.delete(state); // one answer runs one call
+    const approved = answer.action === 'accept' && answer.content?.approve === true;
+    auditLog({ tool: 'chat_approval', for: tool, approved, ok: true });
+    return approved ? null : blocked(`NOT APPROVED in chat, so it did not run: ${description}\n\n` +
+      'Do not repeat the call unless the user asks for it.');
+  }
+
+  if (asks.size >= MAX_REQUESTS) return blocked('Too many approval prompts are open. Try again later.');
+  const id = randomUUID();
+  asks.set(id, { hash, at: Date.now() });
+  const result = inputRequired({
+    inputRequests: {
+      approve: inputRequired.elicit({
+        message: `Conduit wants to ${description}`,
+        requestedSchema: {
+          type: 'object',
+          properties: { approve: { type: 'boolean', title: 'Approve', description: 'Run it' } },
+        },
+      }),
+    },
+    requestState: id,
+  });
   gated.add(result);
   return result;
 }
@@ -64,6 +114,8 @@ export async function gate(tool, args, raw, ctx = {}) {
     return blocked(`CONFIRMATION REQUIRED: ${description}\n\n` +
       'This action changes state. Re-call this tool with confirm: true to proceed.');
   }
+
+  if (mode === 'chat' && canPrompt(ctx.mcp)) return askInChat(tool, args, description, ctx.mcp);
 
   purge();
   const hash = fingerprint(tool, args);
