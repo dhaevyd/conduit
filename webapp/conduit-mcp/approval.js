@@ -3,6 +3,7 @@ import { inputRequired } from '@modelcontextprotocol/server';
 import { createHash, randomUUID } from 'node:crypto';
 import { getSetting, setSetting } from './auth.js';
 import { auditLog } from './audit.js';
+import { severity } from './severity.js';
 
 // Calls that only read run at once (see classify.js). Everything else follows
 // one of these policies:
@@ -81,7 +82,8 @@ function askInChat(tool, args, description, mcp) {
   const result = inputRequired({
     inputRequests: {
       approve: inputRequired.elicit({
-        message: `Conduit wants to ${description}`,
+        // The marker leads so it is seen even if a long command gets cut off.
+        message: `${severity(tool, args).label} · Conduit wants to ${description}`,
         // No fields, so the client only has to offer accept and decline.
         requestedSchema: { type: 'object', properties: {} },
       }),
@@ -137,7 +139,7 @@ export async function gate(tool, args, raw, ctx = {}) {
     requests.delete(request.id);
     return request.status === 'approved' ? null : blocked(`DENIED by the operator: ${description}`);
   }
-  return blocked(`APPROVAL REQUIRED: ${description}\n\n` +
+  return blocked(`APPROVAL REQUIRED: ${severity(tool, args).label} · ${description}\n\n` +
     `Request ${request.id} is waiting in the Conduit web UI. Ask the operator to approve it, ` +
     'then re-call this tool with exactly the same arguments.');
 }

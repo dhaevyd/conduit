@@ -57,6 +57,7 @@ test('chat mode runs a change only after the person approves it', async () => {
   assert.match(await run(client, 'yes'), /Exit: 0/);
   assert.ok(exists(dir, 'yes'));
   assert.match(prompts.at(-1), /touch .*yes.* on host test/);
+  assert.match(prompts.at(-1), /^🟡 MEDIUM/);
 
   const before = prompts.length;
   await client.callTool({ name: 'run_command', arguments: { host_id: hostId, command: 'ls /' } });

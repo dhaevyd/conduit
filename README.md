@@ -152,3 +152,6 @@ before any credential is sent. After rebuilding a server, edit the host and tick
   read as options are refused.
 - Jobs, shells, tunnels, sessions and pending approvals are held in memory and
   are lost on restart (detached jobs keep running on the host).
+
+Each prompt starts with a severity marker (🟢 LOW, 🟡 MEDIUM, 🔴 HIGH) worked out
+from the tool and command. It is a hint to help you read, not a safety check.
