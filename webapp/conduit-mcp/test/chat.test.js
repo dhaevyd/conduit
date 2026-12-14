@@ -45,7 +45,7 @@ test('chat mode runs a change only after the person approves it', async () => {
   assert.equal(client.getNegotiatedProtocolVersion(), '2026-07-28');
 
   for (const [n, reply] of [
-    { action: 'decline' }, { action: 'cancel' }, { action: 'accept', content: {} },
+    { action: 'decline' }, { action: 'cancel' },
     { action: 'accept', content: { approve: false } },
   ].entries()) {
     answer = reply;
@@ -53,7 +53,7 @@ test('chat mode runs a change only after the person approves it', async () => {
     assert.ok(!exists(dir, `no${n}`), `ran after ${JSON.stringify(reply)}`);
   }
 
-  answer = { action: 'accept', content: { approve: true } };
+  answer = { action: 'accept', content: {} };
   assert.match(await run(client, 'yes'), /Exit: 0/);
   assert.ok(exists(dir, 'yes'));
   assert.match(prompts.at(-1), /touch .*yes.* on host test/);

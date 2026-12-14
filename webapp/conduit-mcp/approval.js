@@ -68,7 +68,8 @@ function askInChat(tool, args, description, mcp) {
   const answer = mcp.mcpReq.inputResponses?.approve;
   if (ask && ask.hash === hash && answer) {
     asks.delete(state); // one answer runs one call
-    const approved = answer.action === 'accept' && answer.content?.approve === true;
+    // The button is the answer. An explicit `approve: false` still refuses.
+    const approved = answer.action === 'accept' && answer.content?.approve !== false;
     auditLog({ tool: 'chat_approval', for: tool, approved, ok: true });
     return approved ? null : blocked(`NOT APPROVED in chat, so it did not run: ${description}\n\n` +
       'Do not repeat the call unless the user asks for it.');
@@ -81,10 +82,8 @@ function askInChat(tool, args, description, mcp) {
     inputRequests: {
       approve: inputRequired.elicit({
         message: `Conduit wants to ${description}`,
-        requestedSchema: {
-          type: 'object',
-          properties: { approve: { type: 'boolean', title: 'Approve', description: 'Run it' } },
-        },
+        // No fields, so the client only has to offer accept and decline.
+        requestedSchema: { type: 'object', properties: {} },
       }),
     },
     requestState: id,
