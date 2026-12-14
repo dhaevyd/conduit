@@ -13,7 +13,7 @@ test('destructive commands are HIGH', () => {
 
 test('plain variable reads are LOW, everything unknown is at least MEDIUM', () => {
   for (const c of ['echo $SHELL', 'ls ${HOME}']) assert.equal(level(c), 'LOW', c);
-  for (const c of ['touch a', 'echo $(mystery)', 'docker compose up -d', 'git pull', './deploy.sh', 'echo confirm']) {
+  for (const c of ['touch a', 'echo $(mystery)', 'docker compose up -d', 'git pull', './deploy.sh', 'npm install']) {
     assert.equal(level(c), 'MEDIUM', c);
   }
 });
